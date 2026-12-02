@@ -40,7 +40,10 @@ use bevy_window::{
 use bevy_window::{CursorOptions, PrimaryWindow, RawHandleWrapper};
 
 #[cfg(target_os = "macos")]
-use crate::macos_input::{MacOSWindowEventOrigins, MacOSWindowEventSource};
+use crate::macos_input::{
+    DirectPublication, DirectWindowInputPublication, MacOSWindowEventOrigins,
+    MacOSWindowEventSource,
+};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::ActiveEventLoopExtMacOS;
 
@@ -59,6 +62,8 @@ struct BufferedWindowEvent {
     event: BevyWindowEvent,
     #[cfg(target_os = "macos")]
     source: Option<MacOSWindowEventSource>,
+    #[cfg(target_os = "macos")]
+    direct: Option<(Entity, u64, DirectPublication)>,
 }
 
 impl AppSendEvent for Vec<BufferedWindowEvent> {
@@ -67,6 +72,8 @@ impl AppSendEvent for Vec<BufferedWindowEvent> {
             event: event.into(),
             #[cfg(target_os = "macos")]
             source: None,
+            #[cfg(target_os = "macos")]
+            direct: None,
         });
     }
 }
@@ -232,6 +239,9 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
             } => {
                 let Some(sequence) = event_loop.ordered_user_sequence() else {
                     warn!("explicit direct window input must use the ordered producer");
+                    events
+                        .publication
+                        .retire(DirectWindowInputPublication::Cancelled);
                     return;
                 };
                 // Do not retarget a queued direct primitive to another native window.
@@ -243,9 +253,12 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                     })
                 {
                     warn!("ordered direct input target retired before publication");
+                    events
+                        .publication
+                        .retire(DirectWindowInputPublication::TargetRetired);
                     return;
                 }
-                for (output_index, event) in events.0.into_iter().enumerate() {
+                for (output_index, event) in events.events.into_iter().enumerate() {
                     self.bevy_window_events.push(BufferedWindowEvent {
                         event,
                         source: Some(MacOSWindowEventSource::ExplicitDirect {
@@ -253,6 +266,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                             sequence,
                             output_index,
                         }),
+                        direct: Some((window, native_window, events.publication.clone())),
                     });
                 }
             }
@@ -578,6 +592,15 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.bevy_window_events.retain(|output| {
+            if let Some((_, _, publication)) = &output.direct {
+                publication.retire(DirectWindowInputPublication::Cancelled);
+                false
+            } else {
+                true
+            }
+        });
         // Drop windows while event loop is still active, before TLS destruction.
         // Prevents panic on macOS when exiting from exclusive fullscreen.
         WINIT_WINDOWS.with(|ww| ww.borrow_mut().windows.clear());
@@ -976,6 +999,8 @@ impl WinitAppRunnerState {
                 event: event.into(),
                 #[cfg(target_os = "macos")]
                 source,
+                #[cfg(target_os = "macos")]
+                direct: None,
             });
         }
     }
@@ -999,6 +1024,23 @@ impl WinitAppRunnerState {
 
         #[cfg(target_os = "macos")]
         for output in window_events {
+            if let Some((window, native_window, publication)) = &output.direct {
+                if !publication.pending() {
+                    continue;
+                }
+                // All outputs of the original direct primitive are contiguous.
+                // No schedule or callback runs between these publication writes.
+                if world.get::<Window>(*window).is_none()
+                    || !WINIT_WINDOWS.with_borrow(|windows| {
+                        windows
+                            .get_window(*window)
+                            .is_some_and(|actual| u64::from(actual.id()) == *native_window)
+                    })
+                {
+                    publication.retire(DirectWindowInputPublication::TargetRetired);
+                    continue;
+                }
+            }
             let id = world
                 .resource_mut::<Messages<BevyWindowEvent>>()
                 .write(output.event);
@@ -1006,6 +1048,9 @@ impl WinitAppRunnerState {
                 world
                     .non_send_mut::<MacOSWindowEventOrigins>()
                     .record(id, source);
+            }
+            if let Some((_, _, publication)) = output.direct {
+                publication.publish(id);
             }
         }
 

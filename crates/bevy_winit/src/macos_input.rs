@@ -1,7 +1,10 @@
 //! Original macOS window-event delivery metadata, keyed by the real aggregate
 //! Bevy MessageId. The native objects never become Send or Sync messages.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use crate::{EventLoopProxyWrapper, WinitUserEvent, WINIT_WINDOWS};
 use bevy_ecs::{
@@ -10,7 +13,10 @@ use bevy_ecs::{
     prelude::{NonSendMut, Res},
 };
 use bevy_window::WindowEvent;
-use winit::platform::macos::{EventLoopProxyExtMacOS, MacOSNativeInputOrigin};
+use winit::platform::macos::{
+    EventLoopProxyExtMacOS, MacOSNativeInputOrigin, MacOSOrderedEventReceipt,
+    MacOSOrderedEventStatus,
+};
 
 /// Provenance of an actual converted or synthesized aggregate WindowEvent.
 /// Absence of this record is not evidence of native input.
@@ -49,12 +55,100 @@ pub enum MacOSWindowEventSource {
 /// Private direct payload carried in the original Winit delivery, not a
 /// second queue. Debug deliberately excludes text and key payloads.
 #[derive(Clone, Default)]
-pub struct DirectWindowEvents(pub(crate) Vec<WindowEvent>);
+pub struct DirectWindowEvents {
+    pub(crate) events: Vec<WindowEvent>,
+    pub(crate) publication: DirectPublication,
+}
+
+/// Actual disposition at the original Bevy publisher, not semantic application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectWindowInputPublication {
+    /// The accepted input has not yet completed publication.
+    Pending,
+    /// All actual aggregate message IDs, in primitive output order.
+    Published(Vec<MessageId<WindowEvent>>),
+    /// The original window retired before publication.
+    TargetRetired,
+    /// The original event loop ended before publication.
+    Cancelled,
+}
+
+#[derive(Default)]
+struct PublicationState {
+    expected: usize,
+    ids: Vec<MessageId<WindowEvent>>,
+    terminal: Option<DirectWindowInputPublication>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DirectPublication(Arc<Mutex<PublicationState>>);
+
+impl DirectPublication {
+    fn new(expected: usize) -> Self {
+        Self(Arc::new(Mutex::new(PublicationState {
+            expected,
+            ids: Vec::with_capacity(expected),
+            terminal: None,
+        })))
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.lock().unwrap().terminal.is_none()
+    }
+
+    pub(crate) fn publish(&self, id: MessageId<WindowEvent>) {
+        let mut state = self.0.lock().unwrap();
+        assert!(state.terminal.is_none());
+        state.ids.push(id);
+        if state.ids.len() == state.expected {
+            let ids = std::mem::take(&mut state.ids);
+            state.terminal = Some(DirectWindowInputPublication::Published(ids));
+        }
+    }
+
+    pub(crate) fn retire(&self, disposition: DirectWindowInputPublication) {
+        let mut state = self.0.lock().unwrap();
+        if state.terminal.is_none() {
+            assert!(
+                state.ids.is_empty(),
+                "cannot retire a partially published primitive"
+            );
+            state.terminal = Some(disposition);
+        }
+    }
+}
+
+/// Main-thread receipt of one original explicit input primitive.
+pub struct DirectWindowInputReceipt {
+    delivery: MacOSOrderedEventReceipt,
+    publication: DirectPublication,
+}
+
+impl DirectWindowInputReceipt {
+    /// The sequence allocated by the original Winit producer.
+    pub fn sequence(&self) -> u64 {
+        self.delivery.sequence()
+    }
+
+    /// Observe actual publication; no guessed IDs or inferred semantic success.
+    pub fn publication(&self) -> DirectWindowInputPublication {
+        if self.delivery.status() == MacOSOrderedEventStatus::Cancelled {
+            return DirectWindowInputPublication::Cancelled;
+        }
+        self.publication
+            .0
+            .lock()
+            .unwrap()
+            .terminal
+            .clone()
+            .unwrap_or(DirectWindowInputPublication::Pending)
+    }
+}
 
 impl std::fmt::Debug for DirectWindowEvents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DirectWindowEvents")
-            .field("outputs", &self.0.len())
+            .field("outputs", &self.events.len())
             .finish()
     }
 }
@@ -69,7 +163,10 @@ impl EventLoopProxyWrapper {
         &self,
         window: Entity,
         events: Vec<WindowEvent>,
-    ) -> Result<(), Vec<WindowEvent>> {
+    ) -> Result<DirectWindowInputReceipt, Vec<WindowEvent>> {
+        if events.is_empty() {
+            return Err(events);
+        }
         let Some(native_window) = WINIT_WINDOWS.with_borrow(|windows| {
             windows
                 .get_window(window)
@@ -77,17 +174,24 @@ impl EventLoopProxyWrapper {
         }) else {
             return Err(events);
         };
+        let publication = DirectPublication::new(events.len());
         let event = WinitUserEvent::DirectWindowInput {
             window,
             native_window,
-            events: DirectWindowEvents(events),
+            events: DirectWindowEvents {
+                events,
+                publication: publication.clone(),
+            },
         };
         match self.0.queue_ordered_event(event) {
-            Ok(()) => Ok(()),
+            Ok(delivery) => Ok(DirectWindowInputReceipt {
+                delivery,
+                publication,
+            }),
             Err(winit::event_loop::EventLoopClosed(WinitUserEvent::DirectWindowInput {
                 events,
                 ..
-            })) => Err(events.0),
+            })) => Err(events.events),
             Err(_) => unreachable!("original direct input variant"),
         }
     }

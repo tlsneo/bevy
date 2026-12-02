@@ -301,8 +301,9 @@ fn add_children_nodes(
         return;
     };
     for child in children {
-        if node_entities.contains(*child) {
-            node.push_child(NodeId(child.to_bits()));
+        let id = NodeId(child.to_bits());
+        if node_entities.contains(*child) && !node.children().contains(&id) {
+            node.push_child(id);
         }
     }
 }
@@ -332,5 +333,66 @@ impl Plugin for AccessKitPlugin {
                 )
                     .in_set(AccessibilitySystems::Update),
             );
+    }
+}
+
+#[cfg(test)]
+mod explicit_children_tests {
+    use super::*;
+    use bevy_ecs::system::RunSystemOnce;
+
+    #[test]
+    fn export_preserves_explicit_children_and_adds_unlisted_ecs_children_once() {
+        let mut world = World::new();
+        let window = world.spawn_empty().id();
+        let root = world
+            .spawn(AccessibilityNode(Node::new(Role::TextInput)))
+            .id();
+        let first = world
+            .spawn(AccessibilityNode(Node::new(Role::TextRun)))
+            .id();
+        let second = world
+            .spawn(AccessibilityNode(Node::new(Role::TextRun)))
+            .id();
+        let third = world.spawn(AccessibilityNode(Node::new(Role::Label))).id();
+        let non_ax = world.spawn_empty().id();
+        for child in [first, second, third, non_ax] {
+            world.entity_mut(child).insert(ChildOf(root));
+        }
+        // Explicit AX order differs from ECS order. The explicit references
+        // must survive, and the unlisted ECS child must appear exactly once.
+        let explicit = [NodeId(second.to_bits()), NodeId(first.to_bits())];
+        world
+            .get_mut::<AccessibilityNode>(root)
+            .unwrap()
+            .set_children(explicit);
+        world.insert_resource(InputFocus::default());
+        let update = world
+            .run_system_once(
+                move |nodes: Query<(
+                    Entity,
+                    &AccessibilityNode,
+                    Option<&Children>,
+                    Option<&ChildOf>,
+                )>,
+                      entities: Query<Entity, With<AccessibilityNode>>,
+                      focus: Res<InputFocus>| {
+                    update_adapter(nodes, entities, &Window::default(), window, focus)
+                },
+            )
+            .unwrap();
+        let (_, exported) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == NodeId(root.to_bits()))
+            .unwrap();
+        assert_eq!(
+            exported.children(),
+            [explicit[0], explicit[1], NodeId(third.to_bits())]
+        );
+        assert_eq!(
+            world.get::<AccessibilityNode>(root).unwrap().children(),
+            explicit
+        );
     }
 }

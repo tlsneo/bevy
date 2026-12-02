@@ -142,6 +142,9 @@ pub(crate) fn check_keyboard_focus_lost(
     mut window_focused_reader: MessageReader<WindowFocused>,
     mut window_event_writer: MessageWriter<WindowEvent>,
     mut q_windows: Query<&mut WinitWindowPressedKeys>,
+    #[cfg(target_os = "macos")] mut origins: bevy_ecs::prelude::NonSendMut<
+        crate::macos_input::MacOSWindowEventOrigins,
+    >,
 ) {
     let mut focus_lost = vec![];
     let mut focus_gained = false;
@@ -155,7 +158,12 @@ pub(crate) fn check_keyboard_focus_lost(
 
     if !focus_gained {
         if !focus_lost.is_empty() {
-            window_event_writer.write(WindowEvent::KeyboardFocusLost(KeyboardFocusLost));
+            let _id = window_event_writer.write(WindowEvent::KeyboardFocusLost(KeyboardFocusLost));
+            #[cfg(target_os = "macos")]
+            origins.record(
+                _id,
+                crate::macos_input::MacOSWindowEventSource::KeyboardFocusLost,
+            );
         }
 
         for window in focus_lost {
@@ -171,7 +179,12 @@ pub(crate) fn check_keyboard_focus_lost(
                     window,
                     text: None,
                 };
-                window_event_writer.write(WindowEvent::KeyboardInput(event));
+                let _id = window_event_writer.write(WindowEvent::KeyboardInput(event));
+                #[cfg(target_os = "macos")]
+                origins.record(
+                    _id,
+                    crate::macos_input::MacOSWindowEventSource::FocusRelease { window },
+                );
             }
         }
     }

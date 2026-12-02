@@ -46,6 +46,8 @@ pub mod converters;
 mod cursor;
 #[cfg(all(target_os = "linux", feature = "linux_game_mode"))]
 mod game_mode;
+#[cfg(target_os = "macos")]
+pub mod macos_input;
 mod state;
 mod system;
 mod winit_config;
@@ -167,6 +169,13 @@ impl Plugin for WinitPlugin {
                     .chain(),
             );
 
+        #[cfg(target_os = "macos")]
+        app.init_non_send::<macos_input::MacOSWindowEventOrigins>()
+            .add_systems(
+                Last,
+                macos_input::retire_expired_origins.after(check_keyboard_focus_lost),
+            );
+
         app.add_plugins(AccessKitPlugin);
         app.add_plugins(cursor::WinitCursorPlugin);
 
@@ -242,12 +251,6 @@ pub struct DisplayHandleWrapper(pub winit::event_loop::OwnedDisplayHandle);
 
 trait AppSendEvent {
     fn send(&mut self, event: impl Into<WindowEvent>);
-}
-
-impl AppSendEvent for Vec<WindowEvent> {
-    fn send(&mut self, event: impl Into<WindowEvent>) {
-        self.push(Into::<WindowEvent>::into(event));
-    }
 }
 
 /// The parameters of the [`create_windows`] system.

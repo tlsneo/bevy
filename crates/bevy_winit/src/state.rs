@@ -39,6 +39,11 @@ use bevy_window::{
 #[cfg(target_os = "android")]
 use bevy_window::{CursorOptions, PrimaryWindow, RawHandleWrapper};
 
+#[cfg(target_os = "macos")]
+use crate::macos_input::{MacOSWindowEventOrigins, MacOSWindowEventSource};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::ActiveEventLoopExtMacOS;
+
 use crate::{
     accessibility::ACCESS_KIT_ADAPTERS,
     converters::{self, convert_touch_phase},
@@ -47,6 +52,24 @@ use crate::{
     AppSendEvent, CreateMonitorParams, CreateWindowParams, RawWinitWindowEvent, UpdateMode,
     WinitSettings, WinitUserEvent, WINIT_WINDOWS,
 };
+
+// The same original runner buffer. The association travels with the
+// particular converted output, including when several outputs share a source.
+struct BufferedWindowEvent {
+    event: BevyWindowEvent,
+    #[cfg(target_os = "macos")]
+    source: Option<MacOSWindowEventSource>,
+}
+
+impl AppSendEvent for Vec<BufferedWindowEvent> {
+    fn send(&mut self, event: impl Into<BevyWindowEvent>) {
+        self.push(BufferedWindowEvent {
+            event: event.into(),
+            #[cfg(target_os = "macos")]
+            source: None,
+        });
+    }
+}
 
 /// Persistent state that is used to run the [`App`] according to the current
 /// [`UpdateMode`].
@@ -77,7 +100,7 @@ pub(crate) struct WinitAppRunnerState {
     /// The previous app lifecycle state.
     previous_lifecycle: AppLifecycle,
     /// Bevy window events to send
-    bevy_window_events: Vec<bevy_window::WindowEvent>,
+    bevy_window_events: Vec<BufferedWindowEvent>,
     /// Raw Winit window events to send
     raw_winit_events: Vec<RawWinitWindowEvent>,
     /// this frame's updated winit modifier state per window, buffered for reconciliation
@@ -251,6 +274,8 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                     adapter.process_event(winit_window, &event);
                 }
 
+                #[cfg(target_os = "macos")]
+                let first_output = self.bevy_window_events.len();
                 match event {
                     WindowEvent::Resized(size) => self
                         .bevy_window_events
@@ -432,6 +457,20 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                         }
                     }
                     _ => {}
+                }
+
+                #[cfg(target_os = "macos")]
+                {
+                    // No other producer writes this private runner buffer during
+                    // the original conversion. Bind exactly its emitted outputs,
+                    // not other events with equal payloads.
+                    let source = MacOSWindowEventSource::Winit {
+                        window,
+                        origin: _event_loop.native_input_origin().cloned(),
+                    };
+                    for output in &mut self.bevy_window_events[first_output..] {
+                        output.source = Some(source.clone());
+                    }
                 }
 
                 let mut windows = self.world_mut().query::<(&mut Window, &mut CachedWindow)>();
@@ -897,7 +936,15 @@ impl WinitAppRunnerState {
         }
 
         for event in synthesized {
-            self.bevy_window_events.send(event);
+            #[cfg(target_os = "macos")]
+            let source = Some(MacOSWindowEventSource::ModifierReconciliation {
+                window: event.window,
+            });
+            self.bevy_window_events.push(BufferedWindowEvent {
+                event: event.into(),
+                #[cfg(target_os = "macos")]
+                source,
+            });
         }
     }
 
@@ -918,10 +965,23 @@ impl WinitAppRunnerState {
                 .write_batch(raw_winit_events);
         }
 
+        #[cfg(target_os = "macos")]
+        for output in window_events {
+            let id = world
+                .resource_mut::<Messages<BevyWindowEvent>>()
+                .write(output.event);
+            if let Some(source) = output.source {
+                world
+                    .non_send_mut::<MacOSWindowEventOrigins>()
+                    .record(id, source);
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
         if !window_events.is_empty() {
             world
                 .resource_mut::<Messages<BevyWindowEvent>>()
-                .write_batch(window_events);
+                .write_batch(window_events.into_iter().map(|output| output.event));
         }
     }
 }
@@ -1016,6 +1076,93 @@ mod tests {
     use bevy_app::Update;
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn original_synthetic_keys_have_distinct_actual_message_sources() {
+        use crate::system::check_keyboard_focus_lost;
+        use bevy_ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.add_message::<RawWinitWindowEvent>()
+            .add_message::<BevyWindowEvent>()
+            .add_message::<WindowFocused>()
+            .init_non_send::<MacOSWindowEventOrigins>();
+        let window = app
+            .world_mut()
+            .spawn(WinitWindowPressedKeys(
+                [(KeyCode::ShiftLeft, Key::Shift)].into_iter().collect(),
+            ))
+            .id();
+        let mut runner = WinitAppRunnerState::new(app);
+        runner
+            .pending_modifiers
+            .push((window, Modifiers::default()));
+        runner.forward_bevy_events();
+        let mut cursor = MessageCursor::default();
+        let (event, id) = cursor
+            .read_with_id(runner.world().resource::<Messages<BevyWindowEvent>>())
+            .next()
+            .unwrap();
+        let BevyWindowEvent::KeyboardInput(key) = event else {
+            panic!("modifier reconciliation");
+        };
+        assert_eq!(key.key_code, KeyCode::ShiftLeft);
+        assert_eq!(key.state, bevy_input::ButtonState::Released);
+        assert!(matches!(
+            runner.world().non_send::<MacOSWindowEventOrigins>().get(id),
+            Some(MacOSWindowEventSource::ModifierReconciliation { window: source }) if *source == window
+        ));
+        assert!(runner
+            .world()
+            .get::<WinitWindowPressedKeys>(window)
+            .unwrap()
+            .0
+            .is_empty());
+        let same_key = key.clone();
+        // Real original focus cleanup drains its existing pressed-key ledger.
+        runner
+            .world_mut()
+            .get_mut::<WinitWindowPressedKeys>(window)
+            .unwrap()
+            .0
+            .insert(KeyCode::ShiftLeft, Key::Shift);
+        runner.world_mut().write_message(WindowFocused {
+            window,
+            focused: false,
+        });
+        runner
+            .world_mut()
+            .run_system_once(check_keyboard_focus_lost)
+            .unwrap();
+        let mut events =
+            cursor.read_with_id(runner.world().resource::<Messages<BevyWindowEvent>>());
+        let (lost, lost_id) = events.next().unwrap();
+        assert!(matches!(lost, BevyWindowEvent::KeyboardFocusLost(_)));
+        assert!(matches!(
+            runner
+                .world()
+                .non_send::<MacOSWindowEventOrigins>()
+                .get(lost_id),
+            Some(MacOSWindowEventSource::KeyboardFocusLost)
+        ));
+        let (event, release_id) = events.next().unwrap();
+        let BevyWindowEvent::KeyboardInput(key) = event else {
+            panic!("focus release");
+        };
+        assert_eq!(*key, same_key);
+        assert_ne!(id, release_id);
+        assert!(matches!(
+            runner.world().non_send::<MacOSWindowEventOrigins>().get(release_id),
+            Some(MacOSWindowEventSource::FocusRelease { window: source }) if *source == window
+        ));
+        assert!(events.next().is_none());
+        assert!(runner
+            .world()
+            .get::<WinitWindowPressedKeys>(window)
+            .unwrap()
+            .0
+            .is_empty());
+    }
 
     #[test]
     fn test_react_to_scale_factor_change_with_changed_scale_factor() {

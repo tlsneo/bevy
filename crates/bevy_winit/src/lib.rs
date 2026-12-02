@@ -207,13 +207,26 @@ impl Plugin for WinitPlugin {
 ///     Ok(())
 /// }
 /// ```
-#[derive(Debug, Clone, Copy, Reflect)]
+#[derive(Debug, Clone, Reflect)]
+#[cfg_attr(not(target_os = "macos"), derive(Copy))]
 #[reflect(Debug, Clone)]
 pub enum WinitUserEvent {
     /// Dummy event that just wakes up the winit event loop
     WakeUp,
     /// Tell winit that a window needs to be created
     WindowAdded,
+    /// Explicit direct input submitted through the original ordered main-thread
+    /// producer. The private payload does not become reflected text data.
+    #[cfg(target_os = "macos")]
+    DirectWindowInput {
+        /// The original Bevy target.
+        window: Entity,
+        /// The original Winit window ID selected at submission.
+        native_window: u64,
+        /// The original sequence of aggregate outputs for the primitive.
+        #[reflect(ignore)]
+        events: macos_input::DirectWindowEvents,
+    },
 }
 
 /// The original window event as produced by Winit. This is meant as an escape

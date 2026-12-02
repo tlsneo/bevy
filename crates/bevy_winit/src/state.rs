@@ -224,6 +224,38 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                 create_windows(event_loop, create_window.get_mut(self.world_mut()).unwrap());
                 create_window.apply(self.world_mut());
             }
+            #[cfg(target_os = "macos")]
+            WinitUserEvent::DirectWindowInput {
+                window,
+                native_window,
+                events,
+            } => {
+                let Some(sequence) = event_loop.ordered_user_sequence() else {
+                    warn!("explicit direct window input must use the ordered producer");
+                    return;
+                };
+                // Do not retarget a queued direct primitive to another native window.
+                if self.world().get::<Window>(window).is_none()
+                    || !WINIT_WINDOWS.with_borrow(|windows| {
+                        windows
+                            .get_window(window)
+                            .is_some_and(|actual| u64::from(actual.id()) == native_window)
+                    })
+                {
+                    warn!("ordered direct input target retired before publication");
+                    return;
+                }
+                for (output_index, event) in events.0.into_iter().enumerate() {
+                    self.bevy_window_events.push(BufferedWindowEvent {
+                        event,
+                        source: Some(MacOSWindowEventSource::ExplicitDirect {
+                            window,
+                            sequence,
+                            output_index,
+                        }),
+                    });
+                }
+            }
         }
     }
 

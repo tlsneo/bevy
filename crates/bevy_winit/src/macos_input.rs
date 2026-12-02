@@ -14,7 +14,7 @@ use bevy_ecs::{
 };
 use bevy_window::WindowEvent;
 use winit::platform::macos::{
-    EventLoopProxyExtMacOS, MacOSNativeInputOrigin, MacOSOrderedEventReceipt,
+    EventLoopProxyExtMacOS, MacOSImeEventFacts, MacOSNativeInputOrigin, MacOSOrderedEventReceipt,
     MacOSOrderedEventStatus,
 };
 
@@ -28,6 +28,13 @@ pub enum MacOSWindowEventSource {
         window: Entity,
         /// Original responder facts when that Winit conversion is tagged.
         origin: Option<MacOSNativeInputOrigin>,
+    },
+    /// Original IME facts captured by Winit before its queued delivery.
+    Ime {
+        /// Original Bevy window selected by the converter.
+        window: Entity,
+        /// Actual producer association and terminal fact.
+        facts: MacOSImeEventFacts,
     },
     /// Explicit application input published by the original ordered producer.
     ExplicitDirect {

@@ -510,9 +510,12 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                     // No other producer writes this private runner buffer during
                     // the original conversion. Bind exactly its emitted outputs,
                     // not other events with equal payloads.
-                    let source = MacOSWindowEventSource::Winit {
-                        window,
-                        origin: _event_loop.native_input_origin().cloned(),
+                    let source = match _event_loop.ime_event_facts() {
+                        Some(facts) => MacOSWindowEventSource::Ime { window, facts },
+                        None => MacOSWindowEventSource::Winit {
+                            window,
+                            origin: _event_loop.native_input_origin().cloned(),
+                        },
                     };
                     for output in &mut self.bevy_window_events[first_output..] {
                         output.source = Some(source.clone());

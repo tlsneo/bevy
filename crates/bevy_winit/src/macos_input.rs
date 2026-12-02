@@ -7,15 +7,17 @@ use std::{
 };
 
 use crate::{EventLoopProxyWrapper, WinitUserEvent, WINIT_WINDOWS};
+use bevy_ecs::world::World;
 use bevy_ecs::{
     entity::Entity,
     message::{MessageId, Messages},
     prelude::{NonSendMut, Res},
 };
-use bevy_window::WindowEvent;
+use bevy_window::{Window, WindowEvent};
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::platform::macos::{
-    EventLoopProxyExtMacOS, MacOSImeEventFacts, MacOSNativeInputOrigin, MacOSOrderedEventReceipt,
-    MacOSOrderedEventStatus,
+    EventLoopProxyExtMacOS, MacOSImeContext, MacOSImeEventFacts, MacOSNativeInputOrigin,
+    MacOSOrderedEventReceipt, MacOSOrderedEventStatus, WindowExtMacOS,
 };
 
 /// Provenance of an actual converted or synthesized aggregate WindowEvent.
@@ -202,6 +204,51 @@ impl EventLoopProxyWrapper {
             Err(_) => unreachable!("original direct input variant"),
         }
     }
+}
+
+/// Update the original native window's IME binding at an actual runner/Host
+/// boundary. Unlike deferred Window component changes, withdrawal followed by
+/// acquisition in the same frame reaches the platform twice. The cloned
+/// wrapper retains the real window while no map or component borrow is held.
+///
+/// Returns false only when the original window is no longer available.
+/// Call on the original main-thread event-loop owner.
+pub fn set_window_ime(
+    world: &mut World,
+    window: Entity,
+    projection: Option<(MacOSImeContext, [f64; 4])>,
+) -> bool {
+    if world.get::<Window>(window).is_none() {
+        return false;
+    }
+    let Some(native) = WINIT_WINDOWS.with_borrow(|windows| windows.get_window(window).cloned())
+    else {
+        return false;
+    };
+    // Only actual native windows carry this original cache. Do not replace
+    // its unrelated fields (resize, focus, mode and other pending changes).
+    assert!(world.get::<crate::system::CachedWindow>(window).is_some());
+    native.set_ime_context(projection.map(|(context, _)| context));
+    if let Some((_, [left, top, right, bottom])) = projection {
+        native.set_ime_cursor_area(
+            LogicalPosition::new(left, top),
+            LogicalSize::new(right - left, bottom - top),
+        );
+    }
+    let mut actual = world.get_mut::<Window>(window).expect("original window");
+    actual.ime_enabled = projection.is_some();
+    if let Some((_, [left, top, ..])) = projection {
+        actual.ime_position.x = left as f32;
+        actual.ime_position.y = top as f32;
+    }
+    let enabled = actual.ime_enabled;
+    let position = actual.ime_position;
+    let mut cache = world
+        .get_mut::<crate::system::CachedWindow>(window)
+        .expect("original window cache");
+    cache.ime_enabled = enabled;
+    cache.ime_position = position;
+    true
 }
 
 /// Main-thread associations owned by the original Winit publisher until the

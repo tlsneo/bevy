@@ -35,6 +35,15 @@ impl<W: Send + Sync + 'static> WindowWrapper<W> {
     }
 }
 
+impl<W> Clone for WindowWrapper<W> {
+    fn clone(&self) -> Self {
+        Self {
+            reference: self.reference.clone(),
+            ty: PhantomData,
+        }
+    }
+}
+
 impl<W: 'static> Deref for WindowWrapper<W> {
     type Target = W;
 

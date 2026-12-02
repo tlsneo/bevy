@@ -56,6 +56,28 @@ pub struct ScreenshotCaptured {
     pub image: Image,
 }
 
+/// Terminal failure of the original screenshot producer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenshotFailure {
+    /// The extracted target could not be prepared for this frame.
+    PreparationFailed,
+    /// A prepared target could not encode its screenshot copy.
+    SubmissionSkipped,
+    /// GPU mapping completed with an error, or its callback sender closed.
+    ReadbackFailed,
+}
+
+/// Triggered instead of [`ScreenshotCaptured`] when the original request
+/// finishes without an image. The request is retired by the same screenshot
+/// lifecycle. This event does not report GPU device-wide quiescence.
+#[derive(EntityEvent, Debug)]
+pub struct ScreenshotFailed {
+    /// Original screenshot entity.
+    pub entity: Entity,
+    /// Actual terminal producer failure.
+    pub reason: ScreenshotFailure,
+}
+
 /// A component that signals to the renderer to capture a screenshot this frame.
 ///
 /// This component should be spawned on a new entity with an observer that will trigger
@@ -65,8 +87,8 @@ pub struct ScreenshotCaptured {
 /// that the component is spawned on. The observer should be used to handle the screenshot when it
 /// is ready.
 ///
-/// Note that the screenshot entity will be despawned after the screenshot is captured and the
-/// observer is triggered.
+/// The screenshot entity is despawned after the producer completes and its
+/// [`ScreenshotCaptured`] or [`ScreenshotFailed`] observer is triggered.
 ///
 /// # Usage
 ///
@@ -87,8 +109,9 @@ pub struct Screenshot(pub RenderTarget);
 #[derive(Component, Default)]
 pub struct Capturing;
 
-/// A marker component that indicates that a screenshot has been captured, the image is ready, and
-/// the screenshot entity can be despawned.
+/// Terminal marker: the original producer has returned an image or a failure.
+/// The corresponding observer is triggered by the same deferred command sequence.
+/// After that sequence has run, the screenshot entity can be despawned.
 #[derive(Component, Default)]
 pub struct Captured;
 
@@ -120,10 +143,14 @@ struct ScreenshotPreparedState {
     pub bind_group: BindGroup,
     pub pipeline_id: CachedRenderPipelineId,
     pub size: Extent3d,
+    pub pixel_size: usize,
 }
 
+/// Exact terminal result from the original screenshot producer.
+pub type ScreenshotResult = (Entity, Result<Image, ScreenshotFailure>);
+
 #[derive(Resource, Deref, DerefMut)]
-pub struct CapturedScreenshots(pub Arc<Mutex<Receiver<(Entity, Image)>>>);
+pub struct CapturedScreenshots(pub Arc<Mutex<Receiver<ScreenshotResult>>>);
 
 #[derive(Resource, Deref, DerefMut, Default)]
 struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
@@ -132,7 +159,7 @@ struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
 struct RenderScreenshotsPrepared(EntityHashMap<ScreenshotPreparedState>);
 
 #[derive(Resource, Deref, DerefMut)]
-struct RenderScreenshotsSender(Sender<(Entity, Image)>);
+struct RenderScreenshotsSender(Sender<ScreenshotResult>);
 
 /// Saves the captured screenshot to disk at the provided path.
 ///
@@ -261,9 +288,12 @@ pub fn trigger_screenshots(
     captured_screenshots: ResMut<CapturedScreenshots>,
 ) {
     let captured_screenshots = captured_screenshots.lock().unwrap();
-    while let Ok((entity, image)) = captured_screenshots.try_recv() {
+    while let Ok((entity, result)) = captured_screenshots.try_recv() {
         commands.entity(entity).insert(Captured);
-        commands.trigger(ScreenshotCaptured { image, entity });
+        match result {
+            Ok(image) => commands.trigger(ScreenshotCaptured { image, entity }),
+            Err(reason) => commands.trigger(ScreenshotFailed { entity, reason }),
+        }
     }
 }
 
@@ -349,14 +379,16 @@ fn prepare_screenshots(
                     height: surface_data.configuration.height,
                     ..default()
                 };
-                let (texture_view, state) = prepare_screenshot_state(
+                let Some((texture_view, state)) = prepare_screenshot_state(
                     size,
                     view_format,
                     &render_device,
                     &screenshot_pipeline,
                     &pipeline_cache,
                     &mut pipelines,
-                );
+                ) else {
+                    continue;
+                };
                 prepared.insert(*entity, state);
                 view_target_attachments.insert(
                     target.clone(),
@@ -369,14 +401,16 @@ fn prepare_screenshots(
                     continue;
                 };
                 let view_format = gpu_image.view_format();
-                let (texture_view, state) = prepare_screenshot_state(
+                let Some((texture_view, state)) = prepare_screenshot_state(
                     gpu_image.texture_descriptor.size,
                     view_format,
                     &render_device,
                     &screenshot_pipeline,
                     &pipeline_cache,
                     &mut pipelines,
-                );
+                ) else {
+                    continue;
+                };
                 prepared.insert(*entity, state);
                 view_target_attachments.insert(
                     target.clone(),
@@ -393,14 +427,16 @@ fn prepare_screenshots(
                 };
                 let view_format = manual_texture_view.view_format;
                 let size = manual_texture_view.size.to_extents();
-                let (texture_view, state) = prepare_screenshot_state(
+                let Some((texture_view, state)) = prepare_screenshot_state(
                     size,
                     view_format,
                     &render_device,
                     &screenshot_pipeline,
                     &pipeline_cache,
                     &mut pipelines,
-                );
+                ) else {
+                    continue;
+                };
                 prepared.insert(*entity, state);
                 view_target_attachments.insert(
                     target.clone(),
@@ -421,7 +457,8 @@ fn prepare_screenshot_state(
     pipeline: &ScreenshotToScreenPipeline,
     pipeline_cache: &PipelineCache,
     pipelines: &mut SpecializedRenderPipelines<ScreenshotToScreenPipeline>,
-) -> (TextureView, ScreenshotPreparedState) {
+) -> Option<(TextureView, ScreenshotPreparedState)> {
+    let pixel_size = format.pixel_size().ok()?;
     let texture = render_device.create_texture(&wgpu::TextureDescriptor {
         label: Some("screenshot-capture-rendertarget"),
         size,
@@ -437,7 +474,7 @@ fn prepare_screenshot_state(
     let texture_view = texture.create_view(&Default::default());
     let buffer = render_device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("screenshot-transfer-buffer"),
-        size: gpu_readback::get_aligned_size(size, format.pixel_size().unwrap_or(0) as u32) as u64,
+        size: gpu_readback::get_aligned_size(size, pixel_size as u32) as u64,
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -448,7 +485,7 @@ fn prepare_screenshot_state(
     );
     let pipeline_id = pipelines.specialize(pipeline_cache, pipeline, format);
 
-    (
+    Some((
         texture_view,
         ScreenshotPreparedState {
             texture,
@@ -456,8 +493,9 @@ fn prepare_screenshot_state(
             bind_group,
             pipeline_id,
             size,
+            pixel_size,
         },
-    )
+    ))
 }
 
 pub struct ScreenshotPlugin;
@@ -559,7 +597,7 @@ pub(crate) fn submit_screenshot_commands(
     world: &World,
     state: &mut SystemState<SubmitScreenshotCommandsState>,
     encoder: &mut CommandEncoder,
-) {
+) -> HashSet<Entity> {
     let targets = world.resource::<RenderScreenshotTargets>();
     let prepared = world.resource::<RenderScreenshotsPrepared>();
     let pipelines = world.resource::<PipelineCache>();
@@ -567,9 +605,10 @@ pub(crate) fn submit_screenshot_commands(
     let manual_texture_views = world.resource::<ManualTextureViews>();
 
     let windows = state.get(world).unwrap();
+    let mut submitted = HashSet::new();
 
     for (entity, render_target) in targets.iter() {
-        match render_target {
+        let copied = match render_target {
             NormalizedRenderTarget::Window(window) => {
                 let window = window.entity();
                 let Some((_, window)) = windows.iter().find(|(e, _)| *e == window) else {
@@ -592,7 +631,7 @@ pub(crate) fn submit_screenshot_commands(
                     height,
                     texture_format,
                     swap_chain_texture_view,
-                );
+                )
             }
             NormalizedRenderTarget::Image(image) => {
                 let Some(gpu_image) = gpu_images.get(&image.handle) else {
@@ -601,7 +640,7 @@ pub(crate) fn submit_screenshot_commands(
                 };
                 let width = gpu_image.texture_descriptor.size.width;
                 let height = gpu_image.texture_descriptor.size.height;
-                let texture_format = gpu_image.texture_descriptor.format;
+                let texture_format = gpu_image.view_format();
                 let texture_view = gpu_image.texture_view.deref();
                 render_screenshot(
                     encoder,
@@ -612,7 +651,7 @@ pub(crate) fn submit_screenshot_commands(
                     height,
                     texture_format,
                     texture_view,
-                );
+                )
             }
             NormalizedRenderTarget::TextureView(texture_view) => {
                 let Some(texture_view) = manual_texture_views.get(texture_view) else {
@@ -635,13 +674,15 @@ pub(crate) fn submit_screenshot_commands(
                     height,
                     texture_format,
                     texture_view,
-                );
+                )
             }
-            NormalizedRenderTarget::None { .. } => {
-                // Nothing to screenshot!
-            }
+            NormalizedRenderTarget::None { .. } => false,
         };
+        if copied {
+            submitted.insert(*entity);
+        }
     }
+    submitted
 }
 
 fn render_screenshot(
@@ -653,8 +694,15 @@ fn render_screenshot(
     height: u32,
     texture_format: TextureFormat,
     texture_view: &wgpu::TextureView,
-) {
+) -> bool {
     if let Some(prepared_state) = &prepared.get(entity) {
+        // A changed or unreadable destination cannot authorize a buffer copy.
+        if prepared_state.size.width != width
+            || prepared_state.size.height != height
+            || prepared_state.texture.format() != texture_format
+        {
+            return false;
+        }
         let extent = Extent3d {
             width,
             height,
@@ -690,25 +738,36 @@ fn render_screenshot(
             pass.set_bind_group(0, &prepared_state.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        true
+    } else {
+        false
     }
 }
 
-pub(crate) fn collect_screenshots(world: &mut World) {
+pub(crate) fn collect_screenshots(world: &mut World, submitted: HashSet<Entity>) {
     #[cfg(feature = "trace")]
     let _span = bevy_log::info_span!("collect_screenshots").entered();
 
     let sender = world.resource::<RenderScreenshotsSender>().deref().clone();
+    let targets = world.resource::<RenderScreenshotTargets>();
     let prepared = world.resource::<RenderScreenshotsPrepared>();
 
-    for (entity, prepared) in prepared.iter() {
-        let entity = *entity;
+    // Each extracted request belongs to this producer exactly once. A request
+    // skipped before the actual copy never acquires a readback continuation.
+    for entity in targets.keys().copied() {
+        let Some(prepared) = prepared.get(&entity) else {
+            send_screenshot_result(&sender, entity, Err(ScreenshotFailure::PreparationFailed));
+            continue;
+        };
+        if !submitted.contains(&entity) {
+            send_screenshot_result(&sender, entity, Err(ScreenshotFailure::SubmissionSkipped));
+            continue;
+        }
         let sender = sender.clone();
         let width = prepared.size.width;
         let height = prepared.size.height;
         let texture_format = prepared.texture.format();
-        let Ok(pixel_size) = texture_format.pixel_size() else {
-            continue;
-        };
+        let pixel_size = prepared.pixel_size;
         let buffer = prepared.buffer.clone();
 
         let finish = async move {
@@ -716,13 +775,17 @@ pub(crate) fn collect_screenshots(world: &mut World) {
             let buffer_slice = buffer.slice(..);
             // The polling for this map call is done every frame when the command queue is submitted.
             buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-                if let Err(err) = result {
-                    panic!("{}", err.to_string());
-                }
-                tx.try_send(()).unwrap();
+                // A dropped receiver means the original task no longer exists.
+                let _ = tx.try_send(result);
             });
-            rx.recv().await.unwrap();
-            let data = buffer_slice.get_mapped_range().unwrap();
+            if !matches!(rx.recv().await, Ok(Ok(()))) {
+                send_screenshot_result(&sender, entity, Err(ScreenshotFailure::ReadbackFailed));
+                return;
+            }
+            let Ok(data) = buffer_slice.get_mapped_range() else {
+                send_screenshot_result(&sender, entity, Err(ScreenshotFailure::ReadbackFailed));
+                return;
+            };
             // we immediately move the data to CPU memory to avoid holding the mapped view for long
             let mut result = Vec::from(&*data);
             drop(data);
@@ -744,9 +807,10 @@ pub(crate) fn collect_screenshots(world: &mut World) {
                 result.truncate(initial_row_bytes * height as usize);
             }
 
-            if let Err(e) = sender.send((
+            send_screenshot_result(
+                &sender,
                 entity,
-                Image::new(
+                Ok(Image::new(
                     Extent3d {
                         width,
                         height,
@@ -756,12 +820,20 @@ pub(crate) fn collect_screenshots(world: &mut World) {
                     result,
                     texture_format,
                     RenderAssetUsages::MAIN_WORLD,
-                ),
-            )) {
-                error!("Failed to send screenshot: {}", e);
-            }
+                )),
+            );
         };
 
         AsyncComputeTaskPool::get().spawn(finish).detach();
+    }
+}
+
+fn send_screenshot_result(
+    sender: &Sender<ScreenshotResult>,
+    entity: Entity,
+    result: Result<Image, ScreenshotFailure>,
+) {
+    if let Err(error) = sender.send((entity, result)) {
+        error!("Failed to send screenshot: {}", error);
     }
 }

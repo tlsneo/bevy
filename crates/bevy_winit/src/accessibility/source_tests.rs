@@ -1231,3 +1231,174 @@ fn an_unsubmitted_pending_callback_never_acquires_the_later_retrys_receipt() {
     case.source.return_action(&case.lease, &current).unwrap();
     case.source.return_event(&case.lease, &current).unwrap();
 }
+
+struct ReadOnlyView {
+    target: Vec<u8>,
+    proof: Option<OriginalAccessibilityProof>,
+    _storage: OriginalAccessibilityReadOnly,
+}
+
+#[test]
+fn readonly_view_survives_record_and_association_release_without_native_receipts() {
+    let case = Case::new();
+    let export = case.export(case.control, case.control);
+    case.submit(false, true);
+    let proof = case.proof(&export);
+    let target = vec![5; 257];
+    let bytes = size_of::<ReadOnlyView>()
+        .checked_add(target.capacity())
+        .unwrap()
+        .checked_add(proof.retained_bytes().unwrap())
+        .unwrap();
+    let before = case.source.owned_bytes().unwrap();
+    let storage = case.source.reserve_readonly(&case.lease, bytes).unwrap();
+    let charge = bytes + size_of::<OriginalAccessibilityReadOnly>();
+    assert_eq!(case.source.owned_bytes(), Some(before + charge));
+    let view = Arc::new(ReadOnlyView {
+        target,
+        proof: Some(proof),
+        _storage: storage,
+    });
+    let borrowed = Arc::clone(&view);
+    assert_eq!(
+        case.source.birth.readonly_bytes.load(Ordering::Acquire),
+        charge
+    );
+
+    let initial = case.source.retire_export(&export, false).unwrap();
+    assert!(initial.admission_revoked && initial.actions_returned && initial.callbacks_returned);
+    assert!(
+        !initial.export_withdrawn,
+        "a CPU view cannot invent the SDK withdrawal"
+    );
+    case.submit(false, true);
+    let returned = case.source.retire_export(&export, false).unwrap();
+    assert!(returned.export_withdrawn && returned.actions_returned && returned.callbacks_returned);
+    assert!(
+        case.source
+            .retire(&case.lease)
+            .unwrap()
+            .association_released
+    );
+    assert_eq!(case.source.observation().unwrap().records, 0);
+    assert!(!view.proof.as_ref().unwrap().is_current());
+    assert_eq!(view.target.len(), 257);
+    assert_eq!(
+        case.source.birth.readonly_bytes.load(Ordering::Acquire),
+        charge
+    );
+
+    let without_view = case.source.owned_bytes().unwrap() - charge;
+    let limits = AccessibilitySourceLimits {
+        max_source_bytes: without_view,
+        max_queued_events: 1,
+        max_event_bytes: 4096,
+    };
+    assert!(
+        matches!(
+            case.source.bind_native_id(WindowId::dummy(), limits),
+            Err(AccessibilitySourceError::Capacity)
+        ),
+        "the same birth retains old CPU bytes across native association reuse"
+    );
+    drop(view);
+    assert_eq!(
+        case.source.birth.readonly_bytes.load(Ordering::Acquire),
+        charge
+    );
+    drop(borrowed);
+    assert_eq!(case.source.birth.readonly_bytes.load(Ordering::Acquire), 0);
+    assert_eq!(case.source.owned_bytes(), Some(without_view));
+    let next = case
+        .source
+        .bind_native_id(WindowId::dummy(), limits)
+        .unwrap();
+    assert!(case.source.retire(&next).unwrap().association_released);
+}
+
+#[test]
+fn readonly_negative_view_reserves_old_and_next_until_their_actual_last_owner_returns() {
+    let case = Case::new();
+    let target = vec![8; 113];
+    let bytes = size_of::<ReadOnlyView>() + target.capacity();
+    let base = case.source.owned_bytes().unwrap();
+    let charge = bytes + size_of::<OriginalAccessibilityReadOnly>();
+    {
+        let mut state = case.source.state.lock().unwrap();
+        state.association.as_mut().unwrap().limits.max_source_bytes = base + charge;
+    }
+    let storage = case.source.reserve_readonly(&case.lease, bytes).unwrap();
+    let view = Arc::new(ReadOnlyView {
+        target,
+        proof: None,
+        _storage: storage,
+    });
+    assert_eq!(case.source.owned_bytes(), Some(base + charge));
+    assert!(matches!(
+        case.source.reserve_readonly(&case.lease, bytes),
+        Err(AccessibilitySourceError::Capacity)
+    ));
+    assert_eq!(
+        case.source.birth.readonly_bytes.load(Ordering::Acquire),
+        charge
+    );
+    let borrowed = Arc::clone(&view);
+    drop(view);
+    assert!(matches!(
+        case.source.reserve_readonly(&case.lease, bytes),
+        Err(AccessibilitySourceError::Capacity)
+    ));
+    assert!(borrowed.proof.is_none());
+    assert_eq!(borrowed.target.len(), 113);
+    drop(borrowed);
+    assert_eq!(case.source.owned_bytes(), Some(base));
+    let next = case.source.reserve_readonly(&case.lease, bytes).unwrap();
+    assert_eq!(case.source.owned_bytes(), Some(base + charge));
+    drop(next);
+    assert_eq!(case.source.owned_bytes(), Some(base));
+}
+
+#[test]
+fn readonly_storage_busy_or_overflow_acquires_nothing_and_drop_changes_no_native_facts() {
+    let case = Case::new();
+    let before = case.source.owned_bytes().unwrap();
+    assert!(matches!(
+        case.source.reserve_readonly(&case.lease, usize::MAX),
+        Err(AccessibilitySourceError::Capacity)
+    ));
+    assert_eq!(case.source.owned_bytes(), Some(before));
+    {
+        let _held = case.source.state.lock().unwrap();
+        assert!(matches!(
+            case.source.reserve_readonly(&case.lease, 1),
+            Err(AccessibilitySourceError::Busy)
+        ));
+    }
+    assert_eq!(case.source.owned_bytes(), Some(before));
+    let export = case.export(case.control, case.control);
+    case.submit(false, true);
+    let storage = case.source.reserve_readonly(&case.lease, 256).unwrap();
+    let native_before = case.source.observation().unwrap();
+    drop(storage);
+    let native_after = case.source.observation().unwrap();
+    assert_eq!(native_after.records, native_before.records);
+    assert_eq!(native_after.live_exports, native_before.live_exports);
+    assert_eq!(
+        native_after.withdrawn_exports,
+        native_before.withdrawn_exports
+    );
+    assert_eq!(
+        native_after.action_borrowers,
+        native_before.action_borrowers
+    );
+    assert_eq!(native_after.held_events, native_before.held_events);
+    assert_eq!(
+        native_after.callback_inflight,
+        native_before.callback_inflight
+    );
+    assert_eq!(
+        native_after.effect_borrowers,
+        native_before.effect_borrowers
+    );
+    assert!(case.proof(&export).is_current());
+}

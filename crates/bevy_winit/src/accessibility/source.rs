@@ -66,6 +66,8 @@ struct Birth {
     entity: Entity,
     root: NodeId,
     callbacks: AtomicUsize,
+    // Pure CPU observations can outlive records and native association release.
+    readonly_bytes: AtomicUsize,
 }
 
 pub(crate) enum QueuedAction {
@@ -242,6 +244,24 @@ pub struct OriginalAccessibilityLease {
     released: AtomicBool,
 }
 
+/// Storage reservation for one immutable read-only view of this original source.
+/// Share the containing view, not a newly acquired reservation, when borrowing it.
+/// Its destruction releases only CPU bytes and supplies no native return fact.
+pub struct OriginalAccessibilityReadOnly {
+    birth: Arc<Birth>,
+    bytes: usize,
+}
+
+impl Drop for OriginalAccessibilityReadOnly {
+    fn drop(&mut self) {
+        let previous = self
+            .birth
+            .readonly_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+        debug_assert!(previous >= self.bytes);
+    }
+}
+
 /// One original export allocation; the producer owns its complete record.
 #[derive(Clone)]
 pub struct OriginalAccessibilityExport {
@@ -292,6 +312,13 @@ impl fmt::Debug for OriginalAccessibilityProof {
 }
 
 impl OriginalAccessibilityProof {
+    /// Complete logical storage kept alive by this read-only proof, including
+    /// its frozen snapshot. A view reserves this even when a live record shares
+    /// the snapshot, so record replacement/removal never refunds a live view.
+    pub fn retained_bytes(&self) -> Option<usize> {
+        size_of::<Self>().checked_add(self.snapshot.owned_bytes()?)
+    }
+
     /// Check the same producer record, rather than a current entity lookup.
     pub fn is_current(&self) -> bool {
         let Ok(state) = self.export.source.state.try_lock() else {
@@ -578,6 +605,7 @@ impl WinitActionRequestHandler {
                 entity,
                 root,
                 callbacks: AtomicUsize::new(0),
+                readonly_bytes: AtomicUsize::new(0),
             }),
             queue: VecDeque::new(),
             association: None,
@@ -649,6 +677,7 @@ impl WinitActionRequestHandler {
                     .checked_mul(size_of::<QueuedAction>())?,
             )?
             .checked_add(self.event_bytes)?
+            .checked_add(self.birth.readonly_bytes.load(Ordering::Acquire))?
             .checked_add(self.inflight_bytes)?;
         self.records.iter().try_fold(base, |bytes, record| {
             bytes.checked_add(record.owned_bytes()?)
@@ -772,6 +801,39 @@ impl OriginalAccessibilitySource {
     pub fn owned_bytes(&self) -> Option<usize> {
         self.state.try_lock().ok()?.retained_bytes()
     }
+
+    /// Reserve the complete target/state/proof allocation before creating a
+    /// read-only consumer view. The supplied bytes exclude this guard's own
+    /// inline size, which is charged here. Existing views keep their reservations
+    /// during replacement, native withdrawal and later association reuse.
+    pub fn reserve_readonly(
+        &self,
+        lease: &OriginalAccessibilityLease,
+        bytes: usize,
+    ) -> Result<OriginalAccessibilityReadOnly, AccessibilitySourceError> {
+        let state = self
+            .state
+            .try_lock()
+            .map_err(|_| AccessibilitySourceError::Busy)?;
+        self.check_lease(lease, &state)?;
+        let bytes = bytes
+            .checked_add(size_of::<OriginalAccessibilityReadOnly>())
+            .ok_or(AccessibilitySourceError::Capacity)?;
+        state.check_capacity(Some(bytes))?;
+        // Every increment holds the same original state mutex. Concurrent Drop
+        // can only reduce this amount; it cannot invalidate the checked budget.
+        self.birth
+            .readonly_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(bytes)
+            })
+            .map_err(|_| AccessibilitySourceError::Capacity)?;
+        Ok(OriginalAccessibilityReadOnly {
+            birth: Arc::clone(&self.birth),
+            bytes,
+        })
+    }
+
     /// Full original export record charge, including its frozen target and mapping.
     pub fn export_bytes(&self, export: &OriginalAccessibilityExport) -> Option<usize> {
         let state = self.state.try_lock().ok()?;

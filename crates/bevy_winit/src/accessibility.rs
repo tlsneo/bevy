@@ -45,7 +45,7 @@ pub use source::{
     AccessibilitySourceError, AccessibilitySourceLimits, AccessibilitySourceObservation,
     AccessibilitySourceRetirement, OriginalAccessibilityAction, OriginalAccessibilityEvent,
     OriginalAccessibilityExport, OriginalAccessibilityLease, OriginalAccessibilityProof,
-    OriginalAccessibilitySource, WinitActionRequestHandler,
+    OriginalAccessibilityReadOnly, OriginalAccessibilitySource, WinitActionRequestHandler,
 };
 
 /// Maps window entities to their respective original accessibility handlers.

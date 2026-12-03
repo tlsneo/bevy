@@ -1,14 +1,15 @@
 //! Helpers for mapping window entities to accessibility types
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
 use bevy_input_focus::InputFocus;
 use core::cell::RefCell;
 use std::sync::Mutex;
 use winit::event_loop::ActiveEventLoop;
 
+pub use accesskit::NodeId;
 use accesskit::{
-    ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Node, NodeId, Role,
-    TreeId, TreeInfo, TreeUpdate,
+    ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Node, Role, TreeId,
+    TreeInfo, TreeUpdate,
 };
 use accesskit_winit::Adapter;
 use bevy_a11y::{
@@ -37,37 +38,45 @@ impl AccessKitAdapters {
     }
 }
 
-/// Maps window entities to their respective [`ActionRequest`]s.
+mod mapping;
+mod source;
+pub use source::{
+    AccessibilityCurrent, AccessibilityExportObservation, AccessibilityExportRetirement,
+    AccessibilitySourceError, AccessibilitySourceLimits, AccessibilitySourceObservation,
+    AccessibilitySourceRetirement, OriginalAccessibilityAction, OriginalAccessibilityEvent,
+    OriginalAccessibilityExport, OriginalAccessibilityLease, OriginalAccessibilityProof,
+    OriginalAccessibilitySource, WinitActionRequestHandler,
+};
+
+/// Maps window entities to their respective original accessibility handlers.
 #[derive(Resource, Default, Deref, DerefMut)]
 pub struct WinitActionRequestHandlers(pub EntityHashMap<Arc<Mutex<WinitActionRequestHandler>>>);
 
-/// Forwards `AccessKit` [`ActionRequest`]s from winit to an event channel.
-#[derive(Clone, Default, Deref, DerefMut)]
-pub struct WinitActionRequestHandler(pub VecDeque<ActionRequest>);
-
-impl WinitActionRequestHandler {
-    fn new() -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self(VecDeque::new())))
+impl WinitActionRequestHandlers {
+    /// Borrow the same source created with this window's original SDK adapter.
+    /// This lookup grants no export/currentness proof and creates no new birth.
+    pub fn original_source(&self, window: Entity) -> Option<OriginalAccessibilitySource> {
+        self.get(&window).map(WinitActionRequestHandler::source)
     }
 }
 
 struct AccessKitState {
     name: String,
-    entity: Entity,
+    root: NodeId,
     requested: AccessibilityRequested,
 }
 
 impl AccessKitState {
     fn new(
         name: impl Into<String>,
-        entity: Entity,
+        root: NodeId,
         requested: AccessibilityRequested,
     ) -> Arc<Mutex<Self>> {
         let name = name.into();
 
         Arc::new(Mutex::new(Self {
             name,
-            entity,
+            root,
             requested,
         }))
     }
@@ -80,7 +89,7 @@ impl AccessKitState {
 
     fn build_initial_tree(&mut self) -> TreeUpdate {
         let root = self.build_root();
-        let accesskit_window_id = NodeId(self.entity.to_bits());
+        let accesskit_window_id = self.root;
         let mut tree = TreeInfo::new(accesskit_window_id);
         tree.toolkit_name = Some("Bevy".into());
         tree.toolkit_version = Some(env!("CARGO_PKG_VERSION").into());
@@ -109,26 +118,29 @@ impl WinitActivationHandler {
     }
 }
 
-#[derive(Clone, Default)]
-struct WinitActionHandler(Arc<Mutex<WinitActionRequestHandler>>);
+#[derive(Clone)]
+struct WinitActionHandler(OriginalAccessibilitySource);
 
 impl ActionHandler for WinitActionHandler {
     fn do_action(&mut self, request: ActionRequest) {
-        let mut requests = self.0.lock().unwrap();
-        requests.push_back(request);
+        self.0.enqueue(request);
     }
 }
 
 impl WinitActionHandler {
     pub fn new(handler: Arc<Mutex<WinitActionRequestHandler>>) -> Self {
-        Self(handler)
+        Self(WinitActionRequestHandler::source(&handler))
     }
 }
 
-struct WinitDeactivationHandler;
+struct WinitDeactivationHandler(Arc<Mutex<WinitActionRequestHandler>>);
 
 impl DeactivationHandler for WinitDeactivationHandler {
-    fn deactivate_accessibility(&mut self) {}
+    fn deactivate_accessibility(&mut self) {
+        if let Ok(mut source) = self.0.lock() {
+            source.deactivate();
+        }
+    }
 }
 
 /// Prepares accessibility for a winit window.
@@ -141,12 +153,16 @@ pub(crate) fn prepare_accessibility_for_window(
     adapters: &mut AccessKitAdapters,
     handlers: &mut WinitActionRequestHandlers,
 ) {
-    let state = AccessKitState::new(name, entity, accessibility_requested);
+    // Birth and wire ROOT precede the SDK constructor: activation can call back
+    // synchronously from that constructor and must use the same later root.
+    let Ok(action_request_handler) = WinitActionRequestHandler::new(winit_window, entity) else {
+        return;
+    };
+    let root = action_request_handler.lock().unwrap().root();
+    let state = AccessKitState::new(name, root, accessibility_requested);
     let activation_handler = WinitActivationHandler::new(Arc::clone(&state));
-
-    let action_request_handler = WinitActionRequestHandler::new();
     let action_handler = WinitActionHandler::new(Arc::clone(&action_request_handler));
-    let deactivation_handler = WinitDeactivationHandler;
+    let deactivation_handler = WinitDeactivationHandler(Arc::clone(&action_request_handler));
 
     let adapter = Adapter::with_direct_handlers(
         event_loop,
@@ -167,8 +183,11 @@ fn window_closed(
 ) {
     ACCESS_KIT_ADAPTERS.with_borrow_mut(|adapters| {
         for WindowClosed { window, .. } in window_closed_reader.read() {
+            if let Some(handler) = handlers.remove(window) {
+                handler.lock().unwrap().revoke_native();
+            }
+            // Adapter removal is not a missing export-withdrawal receipt.
             adapters.remove(window);
-            handlers.remove(window);
         }
     });
 }
@@ -179,8 +198,15 @@ fn poll_receivers(
 ) {
     for (_id, handler) in handlers.iter() {
         let mut handler = handler.lock().unwrap();
-        while let Some(event) = handler.pop_front() {
-            actions.write(ActionRequestWrapper(event));
+        // Managed means zero pops/copies by the stock consumer. Its exact
+        // original queue is now drained solely by OriginalAccessibilitySource.
+        if handler.managed() {
+            continue;
+        }
+        while let Some(event) = handler.queue.pop_front() {
+            if let source::QueuedAction::Stock(event) = event {
+                actions.write(ActionRequestWrapper(event));
+            }
         }
     }
 }
@@ -193,6 +219,7 @@ fn should_update_accessibility_nodes(
 }
 
 fn update_accessibility_nodes(
+    handlers: Res<WinitActionRequestHandlers>,
     focus: Option<Res<InputFocus>>,
     primary_window: Query<(Entity, &Window), With<PrimaryWindow>>,
     nodes: Query<(
@@ -214,25 +241,34 @@ fn update_accessibility_nodes(
         let Some(focus) = focus else {
             return;
         };
-        if focus.is_changed() || !nodes.is_empty() {
-            // Don't panic if the focused entity does not currently exist
-            // It's probably waiting to be spawned
-            if let Some(focused_entity) = focus.get()
-                && !node_entities.contains(focused_entity)
-            {
+        let Some(handler) = handlers.get(&primary_window_id) else {
+            return;
+        };
+        let raw = update_adapter(
+            nodes,
+            node_entities,
+            primary_window,
+            primary_window_id,
+            focus,
+        );
+        let prepared = {
+            let Ok(mut source) = handler.try_lock() else {
                 return;
-            }
-
-            adapter.update_if_active(|| {
-                update_adapter(
-                    nodes,
-                    node_entities,
-                    primary_window,
-                    primary_window_id,
-                    focus,
-                )
-            });
-        }
+            };
+            source.prepare_export(raw)
+        };
+        let Ok((update, transaction)) = prepared else {
+            return;
+        };
+        // The SDK may synchronously invoke its action/deactivation handlers.
+        // No original producer/queue mutex may survive this actual SDK call.
+        let mut invoked = false;
+        adapter.update_if_active(|| {
+            invoked = true;
+            update
+        });
+        // Only closure invocation AND normal SDK return confirm submission.
+        handler.lock().unwrap().commit_export(transaction, invoked);
     });
 }
 
@@ -270,7 +306,13 @@ fn update_adapter(
         nodes: to_update,
         tree: None,
         tree_id: TreeId::ROOT,
-        focus: NodeId(focus.get().unwrap_or(primary_window_id).to_bits()),
+        focus: NodeId(
+            focus
+                .get()
+                .filter(|entity| node_entities.contains(*entity))
+                .unwrap_or(primary_window_id)
+                .to_bits(),
+        ),
     }
 }
 

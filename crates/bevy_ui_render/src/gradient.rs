@@ -80,6 +80,7 @@ pub struct GradientMeta {
     vertices: RawBufferVec<UiGradientVertex>,
     indices: RawBufferVec<u32>,
     view_bind_group: Option<BindGroup>,
+    prepared: HashMap<(Entity, MainEntity), Result<PreparedGradient, GradientQueryError>>,
 }
 
 impl Default for GradientMeta {
@@ -88,6 +89,7 @@ impl Default for GradientMeta {
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
             indices: RawBufferVec::new(BufferUsages::INDEX),
             view_bind_group: None,
+            prepared: HashMap::default(),
         }
     }
 }
@@ -411,6 +413,202 @@ pub struct ExtractedGradients {
     /// This is a two-level data structure so that we can quickly remove all
     /// gradients associated with a main-world entity when it changes.
     pub items: MainEntityHashMap<(Entity, EntityIndexMap<ExtractedGradient>)>,
+}
+
+/// Geometry from the actual extracted gradient, in physical UI coordinates.
+pub struct GradientGeometry<'a> {
+    pub camera: Entity,
+    pub rect: Rect,
+    pub transform: Affine2,
+    pub clip: Option<&'a CalculatedClip>,
+}
+
+/// A gradient item could not be identified or its actual data is invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GradientQueryError {
+    Missing,
+    Stale,
+    Invalid,
+}
+
+/// The result of the original gradient preparation for this render pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GradientReadiness {
+    NoOp,
+    Waiting,
+    Ready,
+}
+
+struct PreparedGradient {
+    phase: RetainedViewEntity,
+    camera: Entity,
+    pipeline: CachedRenderPipelineId,
+    batch_range: Range<u32>,
+    output: PreparedGradientOutput,
+}
+
+enum PreparedGradientOutput {
+    Waiting,
+    NoOp,
+    Ready {
+        indices: Range<u32>,
+        vertices: Range<u32>,
+    },
+}
+
+/// Returns the ID of the registered gradient render-command tuple.
+pub fn gradient_draw_id(world: &World) -> Option<DrawFunctionId> {
+    world
+        .get_resource::<DrawFunctions<TransparentUi>>()?
+        .read()
+        .get_id::<DrawGradientFns>()
+}
+
+fn validate_gradient_geometry(gradient: &ExtractedGradient) -> Result<(), GradientQueryError> {
+    if matches!(
+        gradient.resolved_gradient,
+        ResolvedGradient::InvalidRadial(_)
+    ) || !gradient.rect.min.is_finite()
+        || !gradient.rect.max.is_finite()
+        || !gradient.transform.is_finite()
+    {
+        return Err(GradientQueryError::Invalid);
+    }
+    Ok(())
+}
+
+/// Reads the original extracted item; it does not resolve author properties again.
+pub fn gradient_geometry<'w>(
+    world: &'w World,
+    item: &TransparentUi,
+    camera: Entity,
+) -> Result<GradientGeometry<'w>, GradientQueryError> {
+    if item.draw_function != gradient_draw_id(world).ok_or(GradientQueryError::Missing)? {
+        return Err(GradientQueryError::Stale);
+    }
+    let extracted = world
+        .get_resource::<ExtractedGradients>()
+        .ok_or(GradientQueryError::Missing)?;
+    let (actual_camera, entries) = extracted
+        .items
+        .get(&item.main_entity())
+        .ok_or(GradientQueryError::Missing)?;
+    if *actual_camera != camera {
+        return Err(GradientQueryError::Stale);
+    }
+    let gradient = entries
+        .get(&item.entity())
+        .ok_or(GradientQueryError::Missing)?;
+    validate_gradient_geometry(gradient)?;
+    Ok(GradientGeometry {
+        camera: *actual_camera,
+        rect: gradient.rect,
+        transform: gradient.transform,
+        clip: gradient.clip.as_ref(),
+    })
+}
+
+/// Checks the original preparation when replaying an item into a fresh local view.
+///
+/// The caller owns this frame's local view and must establish that it was created
+/// before `PrepareResources`, belongs to this camera/pass, and has not been retired.
+/// This query is not a freshness proof for a reused or arbitrary view. A fresh view's
+/// `ViewUniformOffset` is inserted only after the original uniform writer succeeds.
+pub fn gradient_readiness(
+    world: &World,
+    phase: RetainedViewEntity,
+    view: Entity,
+    item: &TransparentUi,
+    camera: Entity,
+) -> Result<GradientReadiness, GradientQueryError> {
+    gradient_geometry(world, item, camera)?;
+    let phases = world
+        .get_resource::<ViewSortedRenderPhases<TransparentUi>>()
+        .ok_or(GradientQueryError::Missing)?;
+    let actual = phases
+        .get(&phase)
+        .and_then(|phase| phase.items.get(&item.entity))
+        .ok_or(GradientQueryError::Stale)?;
+    if actual.draw_function != item.draw_function
+        || actual.pipeline != item.pipeline
+        || actual.batch_range != item.batch_range
+        || actual.sort_key != item.sort_key
+        || !actual.indexed
+        || !item.indexed
+    {
+        return Err(GradientQueryError::Stale);
+    }
+    let camera_view = world
+        .get::<UiCameraView>(camera)
+        .ok_or(GradientQueryError::Missing)?;
+    let source_view = world
+        .get::<ExtractedView>(camera_view.0)
+        .ok_or(GradientQueryError::Missing)?;
+    let local_view = world
+        .get::<ExtractedView>(view)
+        .ok_or(GradientQueryError::Stale)?;
+    if view == camera_view.0 || local_view.target_format != source_view.target_format {
+        return Err(GradientQueryError::Stale);
+    }
+    let Some(meta) = world.get_resource::<GradientMeta>() else {
+        return Ok(GradientReadiness::Waiting);
+    };
+    let Some(prepared) = meta.prepared.get(&item.entity) else {
+        return Ok(GradientReadiness::Waiting);
+    };
+    let prepared = prepared.as_ref().map_err(|error| *error)?;
+    if prepared.phase != phase
+        || prepared.camera != camera
+        || prepared.pipeline != item.pipeline
+        || prepared.batch_range != item.batch_range
+    {
+        return Err(GradientQueryError::Stale);
+    }
+    let (indices, vertices) = match &prepared.output {
+        PreparedGradientOutput::Waiting => return Ok(GradientReadiness::Waiting),
+        PreparedGradientOutput::NoOp => return Ok(GradientReadiness::NoOp),
+        PreparedGradientOutput::Ready { indices, vertices } => (indices, vertices),
+    };
+    let Some(batch) = world.get::<GradientBatch>(item.entity()) else {
+        return Ok(GradientReadiness::Waiting);
+    };
+    if batch.range != *indices
+        || indices.is_empty()
+        || vertices.is_empty()
+        || indices.end as usize > meta.indices.len()
+        || vertices.end as usize > meta.vertices.len()
+        || item.batch_range.len() != 1
+    {
+        return Err(GradientQueryError::Stale);
+    }
+    if meta.view_bind_group.is_none()
+        || meta.vertices.buffer().is_none()
+        || meta.indices.buffer().is_none()
+        || world.get::<ViewUniformOffset>(view).is_none()
+    {
+        return Ok(GradientReadiness::Waiting);
+    }
+    let Some(cache) = world.get_resource::<PipelineCache>() else {
+        return Ok(GradientReadiness::Waiting);
+    };
+    match cache.get_render_pipeline_state(item.pipeline) {
+        CachedPipelineState::Queued | CachedPipelineState::Creating(_) => {
+            return Ok(GradientReadiness::Waiting);
+        }
+        CachedPipelineState::Err(_) => return Err(GradientQueryError::Invalid),
+        CachedPipelineState::Ok(_) => {}
+    }
+    let descriptor = cache.get_render_pipeline_descriptor(item.pipeline);
+    let Some(fragment) = &descriptor.fragment else {
+        return Err(GradientQueryError::Invalid);
+    };
+    if fragment.targets.len() != 1
+        || fragment.targets[0].as_ref().map(|target| target.format)
+            != Some(local_view.target_format)
+    {
+        return Err(GradientQueryError::Stale);
+    }
+    Ok(GradientReadiness::Ready)
 }
 
 // Interpolate implicit stops (where position is `f32::NAN`)
@@ -987,6 +1185,85 @@ fn convert_color_to_space(color: LinearRgba, space: InterpolationColorSpace) -> 
     }
 }
 
+fn begin_gradient_preparation(
+    meta: &mut GradientMeta,
+    extracted: &ExtractedGradients,
+    phases: &mut ViewSortedRenderPhases<TransparentUi>,
+    draw_function: DrawFunctionId,
+) {
+    meta.vertices.clear();
+    meta.indices.clear();
+    meta.view_bind_group = None;
+    meta.prepared.clear();
+    for (phase, items) in phases.iter_mut() {
+        for (key, item) in items.items.iter_mut() {
+            if item.draw_function != draw_function {
+                continue;
+            }
+            item.batch_range = 0..0;
+            let entry = meta.prepared.entry(item.entity);
+            if let Entry::Occupied(mut entry) = entry {
+                // A pair is one executable item, even when another phase also refers to it.
+                let _ = entry.insert(Err(GradientQueryError::Invalid));
+                continue;
+            }
+            let Entry::Vacant(entry) = entry else {
+                unreachable!();
+            };
+            let prepared = (|| {
+                if *key != item.entity || !item.indexed {
+                    return Err(GradientQueryError::Stale);
+                }
+                let (camera, gradients) = extracted
+                    .items
+                    .get(&item.main_entity())
+                    .ok_or(GradientQueryError::Missing)?;
+                let gradient = gradients
+                    .get(&item.entity())
+                    .ok_or(GradientQueryError::Missing)?;
+                validate_gradient_geometry(gradient)?;
+                Ok(PreparedGradient {
+                    phase: *phase,
+                    camera: *camera,
+                    pipeline: item.pipeline,
+                    batch_range: 0..0,
+                    output: PreparedGradientOutput::Waiting,
+                })
+            })();
+            entry.insert(prepared);
+        }
+    }
+}
+
+fn gradient_triangles(
+    points: impl IntoIterator<Item = Vec2>,
+) -> Result<Vec<[u32; 3]>, GradientQueryError> {
+    let points: Vec<_> = points.into_iter().collect();
+    if points.iter().any(|point| !point.is_finite()) {
+        return Err(GradientQueryError::Invalid);
+    }
+    let mut triangles = Vec::new();
+    let Some(first) = points.first() else {
+        return Ok(triangles);
+    };
+    for index in 1..points.len().saturating_sub(1) {
+        let second = points[index];
+        let third = points[index + 1];
+        let a = (
+            f64::from(second.x) - f64::from(first.x),
+            f64::from(second.y) - f64::from(first.y),
+        );
+        let b = (
+            f64::from(third.x) - f64::from(first.x),
+            f64::from(third.y) - f64::from(first.y),
+        );
+        if a.0 * b.1 - a.1 * b.0 != 0.0 {
+            triangles.push([0, index as u32, index as u32 + 1]);
+        }
+    }
+    Ok(triangles)
+}
+
 pub fn prepare_gradient(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
@@ -998,159 +1275,163 @@ pub fn prepare_gradient(
     gradients_pipeline: Res<GradientPipeline>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     mut previous_len: Local<usize>,
+    draw_functions: Res<DrawFunctions<TransparentUi>>,
 ) {
-    if let Some(view_binding) = view_uniforms.uniforms.binding() {
-        let mut batches: Vec<(Entity, GradientBatch)> = Vec::with_capacity(*previous_len);
+    let draw_function = draw_functions.read().id::<DrawGradientFns>();
+    begin_gradient_preparation(
+        &mut ui_meta,
+        &extracted_gradients,
+        &mut phases,
+        draw_function,
+    );
+    let Some(view_binding) = view_uniforms.uniforms.binding() else {
+        return;
+    };
+    let mut batches: Vec<(Entity, GradientBatch)> = Vec::with_capacity(*previous_len);
+    ui_meta.view_bind_group = Some(render_device.create_bind_group(
+        "gradient_view_bind_group",
+        &pipeline_cache.get_bind_group_layout(&gradients_pipeline.view_layout),
+        &BindGroupEntries::single(view_binding),
+    ));
 
-        ui_meta.vertices.clear();
-        ui_meta.indices.clear();
-        ui_meta.view_bind_group = Some(render_device.create_bind_group(
-            "gradient_view_bind_group",
-            &pipeline_cache.get_bind_group_layout(&gradients_pipeline.view_layout),
-            &BindGroupEntries::single(view_binding),
-        ));
-
-        // Buffer indexes
-        let mut vertices_index = 0;
-        let mut indices_index = 0;
-
-        for ui_phase in phases.values_mut() {
-            for item_index in 0..ui_phase.items.len() {
-                let item = &mut ui_phase.items[item_index];
-                if let Some(gradient) = extracted_gradients
-                    .items
-                    .get(&item.main_entity())
-                    .and_then(|(_, subgradients)| subgradients.get(&item.entity()))
-                {
-                    if let ResolvedGradient::InvalidRadial(_) = gradient.resolved_gradient {
-                        *item.batch_range_mut() = 0..0;
-                        continue;
-                    }
-                    *item.batch_range_mut() = item_index as u32..item_index as u32 + 1;
-                    let uinode_rect = gradient.rect;
-
-                    let rect_size = uinode_rect.size();
-
-                    // Specify the corners of the node
-                    let corner_points = QUAD_VERTEX_POSITIONS.map(|pos| pos * rect_size);
-                    let positions =
-                        corner_points.map(|pos| gradient.transform.transform_point2(pos));
-
-                    let uvs = { [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y] };
-
-                    let mut flags = if let NodeType::Border(borders) = gradient.node_type {
-                        borders
-                    } else {
-                        0
-                    };
-
-                    let (g_start, g_dir, g_flags) = match gradient.resolved_gradient {
-                        ResolvedGradient::Linear { angle } => {
-                            let (origin, direction) = linear_gradient_origin(angle, rect_size);
-                            (origin, direction, 0)
-                        }
-                        ResolvedGradient::Conic { center, start } => (
-                            center.into(),
-                            conic_start_direction(start),
-                            shader_flags::CONIC,
-                        ),
-                        ResolvedGradient::Radial { center, size } => (
-                            center.into(),
-                            Vec2::splat(if size.y != 0. { size.x / size.y } else { 1. }).into(),
-                            shader_flags::RADIAL,
-                        ),
-                        ResolvedGradient::RadialNormalized { center, radii } => (
-                            center.into(),
-                            radii.into(),
-                            shader_flags::RADIAL | NORMALIZED_RADIAL,
-                        ),
-                        ResolvedGradient::InvalidRadial(_) => {
-                            unreachable!("invalid radial items have no batch")
-                        }
-                    };
-
-                    flags |= g_flags;
-
-                    let vertices = clip_polygon(
-                        gradient.clip.as_ref(),
-                        &[
-                            (positions[0], (uvs[0], corner_points[0])),
-                            (positions[1], (uvs[1], corner_points[1])),
-                            (positions[2], (uvs[2], corner_points[2])),
-                            (positions[3], (uvs[3], corner_points[3])),
+    for (phase, ui_phase) in phases.iter_mut() {
+        for item_index in 0..ui_phase.items.len() {
+            let item = &mut ui_phase.items[item_index];
+            let Some(Ok(prepared)) = ui_meta.prepared.get(&item.entity) else {
+                continue;
+            };
+            if item.draw_function != draw_function || prepared.phase != *phase {
+                continue;
+            }
+            let gradient = &extracted_gradients.items[&item.main_entity()].1[&item.entity()];
+            let rect_size = gradient.rect.size();
+            let corner_points = QUAD_VERTEX_POSITIONS.map(|pos| pos * rect_size);
+            let positions = corner_points.map(|pos| gradient.transform.transform_point2(pos));
+            if positions.iter().any(|point| !point.is_finite()) {
+                ui_meta
+                    .prepared
+                    .insert(item.entity, Err(GradientQueryError::Invalid));
+                continue;
+            }
+            let uvs = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
+            let vertices = clip_polygon(
+                gradient.clip.as_ref(),
+                &[
+                    (positions[0], (uvs[0], corner_points[0])),
+                    (positions[1], (uvs[1], corner_points[1])),
+                    (positions[2], (uvs[2], corner_points[2])),
+                    (positions[3], (uvs[3], corner_points[3])),
+                ],
+                |a, b, t| (a.0.lerp(b.0, t), a.1.lerp(b.1, t)),
+            );
+            let triangles = match gradient_triangles(vertices.iter().map(|vertex| vertex.0)) {
+                Ok(triangles) => triangles,
+                Err(error) => {
+                    ui_meta.prepared.insert(item.entity, Err(error));
+                    continue;
+                }
+            };
+            if triangles.is_empty() || gradient.stops.is_empty() {
+                let prepared = ui_meta
+                    .prepared
+                    .get_mut(&item.entity)
+                    .unwrap()
+                    .as_mut()
+                    .unwrap();
+                prepared.output = PreparedGradientOutput::NoOp;
+                continue;
+            }
+            let mut flags = if let NodeType::Border(borders) = gradient.node_type {
+                borders
+            } else {
+                0
+            };
+            let (g_start, g_dir, g_flags) = match gradient.resolved_gradient {
+                ResolvedGradient::Linear { angle } => {
+                    let (origin, direction) = linear_gradient_origin(angle, rect_size);
+                    (origin, direction, 0)
+                }
+                ResolvedGradient::Conic { center, start } => (
+                    center.into(),
+                    conic_start_direction(start),
+                    shader_flags::CONIC,
+                ),
+                ResolvedGradient::Radial { center, size } => (
+                    center.into(),
+                    Vec2::splat(if size.y != 0. { size.x / size.y } else { 1. }).into(),
+                    shader_flags::RADIAL,
+                ),
+                ResolvedGradient::RadialNormalized { center, radii } => (
+                    center.into(),
+                    radii.into(),
+                    shader_flags::RADIAL | NORMALIZED_RADIAL,
+                ),
+                ResolvedGradient::InvalidRadial(_) => {
+                    unreachable!("invalid radial items have no batch")
+                }
+            };
+            flags |= g_flags;
+            let index_start = ui_meta.indices.len() as u32;
+            let vertex_start = ui_meta.vertices.len() as u32;
+            for_each_gradient_segment(&gradient.stops, |start_stop, end_stop, fill_flags| {
+                let start_color = convert_color_to_space(start_stop.0, gradient.color_space);
+                let end_color = convert_color_to_space(end_stop.0, gradient.color_space);
+                let stop_flags = flags | fill_flags;
+                let vertex_offset = ui_meta.vertices.len() as u32;
+                for &(position, (uv, point)) in &vertices {
+                    ui_meta.vertices.push(UiGradientVertex {
+                        position: position.extend(0.).into(),
+                        uv: uv.into(),
+                        flags: stop_flags,
+                        radius: gradient.border_radius.into(),
+                        border: [
+                            gradient.border.min_inset.x,
+                            gradient.border.min_inset.y,
+                            gradient.border.max_inset.x,
+                            gradient.border.max_inset.y,
                         ],
-                        |a, b, t| (a.0.lerp(b.0, t), a.1.lerp(b.1, t)),
-                    );
-                    if vertices.is_empty() {
-                        continue;
-                    }
-                    let segment_index_count = 3 * (vertices.len() as u32 - 2);
-
-                    let mut segment_count = 0;
-
-                    for_each_gradient_segment(
-                        &gradient.stops,
-                        |start_stop, end_stop, fill_flags| {
-                            let start_color =
-                                convert_color_to_space(start_stop.0, gradient.color_space);
-                            let end_color =
-                                convert_color_to_space(end_stop.0, gradient.color_space);
-                            let stop_flags = flags | fill_flags;
-
-                            for &(position, (uv, point)) in &vertices {
-                                ui_meta.vertices.push(UiGradientVertex {
-                                    position: position.extend(0.).into(),
-                                    uv: uv.into(),
-                                    flags: stop_flags,
-                                    radius: gradient.border_radius.into(),
-                                    border: [
-                                        gradient.border.min_inset.x,
-                                        gradient.border.min_inset.y,
-                                        gradient.border.max_inset.x,
-                                        gradient.border.max_inset.y,
-                                    ],
-                                    size: rect_size.xy().into(),
-                                    g_start,
-                                    g_dir,
-                                    point: point.into(),
-                                    start_color,
-                                    start_len: start_stop.1,
-                                    end_len: end_stop.1,
-                                    end_color,
-                                    hint: start_stop.2,
-                                });
-                            }
-
-                            for i in 1..vertices.len() as u32 - 1 {
-                                ui_meta.indices.push(indices_index);
-                                ui_meta.indices.push(indices_index + i);
-                                ui_meta.indices.push(indices_index + i + 1);
-                            }
-                            indices_index += vertices.len() as u32;
-                            segment_count += 1;
-                        },
-                    );
-
-                    if 0 < segment_count {
-                        let vertices_count = segment_index_count * segment_count;
-
-                        batches.push((
-                            item.entity(),
-                            GradientBatch {
-                                range: vertices_index..(vertices_index + vertices_count),
-                            },
-                        ));
-
-                        vertices_index += vertices_count;
+                        size: rect_size.xy().into(),
+                        g_start,
+                        g_dir,
+                        point: point.into(),
+                        start_color,
+                        start_len: start_stop.1,
+                        end_len: end_stop.1,
+                        end_color,
+                        hint: start_stop.2,
+                    });
+                }
+                for triangle in &triangles {
+                    for index in triangle {
+                        ui_meta.indices.push(vertex_offset + index);
                     }
                 }
+            });
+            let indices = index_start..ui_meta.indices.len() as u32;
+            let vertices = vertex_start..ui_meta.vertices.len() as u32;
+            let prepared = ui_meta
+                .prepared
+                .get_mut(&item.entity)
+                .unwrap()
+                .as_mut()
+                .unwrap();
+            if indices.is_empty() {
+                prepared.output = PreparedGradientOutput::NoOp;
+                continue;
             }
+            item.batch_range = item_index as u32..item_index as u32 + 1;
+            prepared.batch_range = item.batch_range.clone();
+            prepared.output = PreparedGradientOutput::Ready {
+                indices: indices.clone(),
+                vertices,
+            };
+            batches.push((item.entity(), GradientBatch { range: indices }));
         }
-        ui_meta.vertices.write_buffer(&render_device, &render_queue);
-        ui_meta.indices.write_buffer(&render_device, &render_queue);
-        *previous_len = batches.len();
-        commands.try_insert_batch(batches);
     }
+    ui_meta.vertices.write_buffer(&render_device, &render_queue);
+    ui_meta.indices.write_buffer(&render_device, &render_queue);
+    *previous_len = batches.len();
+    commands.try_insert_batch(batches);
 }
 
 pub type DrawGradientFns = (SetItemPipeline, SetGradientViewBindGroup<0>, DrawGradient);

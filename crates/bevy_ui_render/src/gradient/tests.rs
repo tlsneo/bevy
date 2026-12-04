@@ -4,6 +4,7 @@ use bevy_extract::MainWorld;
 use bevy_reflect::{PartialReflect, ReflectMut};
 use bevy_ui::UiPosition;
 
+mod compositing;
 mod native;
 
 const RED: LinearRgba = LinearRgba::new(1.0, 0.0, 0.0, 0.5);

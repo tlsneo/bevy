@@ -11,6 +11,10 @@ mod blur;
 pub mod box_shadow;
 pub mod clipping;
 mod gradient;
+pub use gradient::{
+    gradient_draw_id, gradient_geometry, gradient_readiness, GradientGeometry, GradientQueryError,
+    GradientReadiness,
+};
 mod image;
 pub use image::ImageNodeAssetChangedSystems;
 mod pipeline;

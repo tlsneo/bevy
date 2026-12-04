@@ -702,4 +702,315 @@ fn assert_invalid_radial_is_not_prepared(
         );
         previous = Some(render_entity);
     }
+    assert_compositing_preparation(&mut render, &mut prepare_schedule, entity, camera, retained);
+}
+
+#[test]
+#[ignore = "requires a native GPU"]
+fn native_gradient_compositing_preparation() {
+    let mut app = App::new();
+    app.add_plugins((
+        TaskPoolPlugin::default(),
+        AssetPlugin::default(),
+        ImagePlugin::default(),
+        MeshPlugin,
+        RenderPlugin {
+            synchronous_pipeline_compilation: true,
+            ..Default::default()
+        },
+    ));
+    app.finish();
+    app.cleanup();
+    let device = app.world().resource::<RenderDevice>().clone();
+    let queue = app.world().resource::<RenderQueue>().clone();
+    println!(
+        "gradient compositing device: {:?}",
+        &**app.world().resource::<RenderAdapterInfo>()
+    );
+    let mut cache = app
+        .sub_app_mut(RenderApp)
+        .world_mut()
+        .remove_resource::<PipelineCache>()
+        .unwrap();
+    let (shaders, shader, _) = shader_assets();
+    for (id, shader) in shaders.iter() {
+        cache.set_shader(id, shader.clone());
+    }
+    assert_invalid_radial_is_not_prepared(device, queue, cache, shader);
+}
+
+fn assert_compositing_preparation(
+    render: &mut World,
+    prepare: &mut Schedule,
+    main: Entity,
+    camera: Entity,
+    phase: RetainedViewEntity,
+) {
+    let pair = (extracted(render, main).0, MainEntity::from(main));
+    let local = render
+        .spawn((
+            ExtractedView {
+                retained_view_entity: RetainedViewEntity::new(pair.1, None, 2),
+                clip_from_view: Mat4::IDENTITY,
+                world_from_view: Default::default(),
+                clip_from_world: None,
+                target_format: TextureFormat::Rgba8UnormSrgb,
+                viewport: UVec4::new(0, 0, 160, 80),
+                color_grading: ColorGrading::default(),
+                invert_culling: false,
+            },
+            // The fixture's real uniform writer above wrote entry zero; full scheduling
+            // and local-view ownership are covered by the consuming renderer's tests.
+            ViewUniformOffset { offset: 0 },
+        ))
+        .id();
+    let readiness = |render: &World| {
+        let item = &render.resource::<ViewSortedRenderPhases<TransparentUi>>()[&phase].items[&pair];
+        gradient_readiness(render, phase, local, item, camera)
+    };
+    render.resource_mut::<PipelineCache>().process_queue();
+    assert_eq!(readiness(render), Ok(GradientReadiness::Ready));
+    println!("gradient compositing original prepare: Ready");
+
+    render.entity_mut(local).remove::<ViewUniformOffset>();
+    assert_eq!(readiness(render), Ok(GradientReadiness::Waiting));
+    render
+        .entity_mut(local)
+        .insert(ViewUniformOffset { offset: 0 });
+    render
+        .get_mut::<ExtractedView>(local)
+        .unwrap()
+        .target_format = TextureFormat::Rgba16Float;
+    assert_eq!(readiness(render), Err(GradientQueryError::Stale));
+    render
+        .get_mut::<ExtractedView>(local)
+        .unwrap()
+        .target_format = TextureFormat::Rgba8UnormSrgb;
+
+    let binding = render
+        .resource_mut::<GradientMeta>()
+        .view_bind_group
+        .take()
+        .unwrap();
+    assert_eq!(readiness(render), Ok(GradientReadiness::Waiting));
+    render.resource_mut::<GradientMeta>().view_bind_group = Some(binding);
+    let batch = render.entity_mut(pair.0).take::<GradientBatch>().unwrap();
+    assert_eq!(readiness(render), Ok(GradientReadiness::Waiting));
+    render.entity_mut(pair.0).insert(GradientBatch {
+        range: batch.range.start..batch.range.end - 1,
+    });
+    assert_eq!(readiness(render), Err(GradientQueryError::Stale));
+    render.entity_mut(pair.0).insert(batch);
+    assert_eq!(readiness(render), Ok(GradientReadiness::Ready));
+    println!("gradient compositing missing offset/binding/batch and wrong target/range: rejected");
+
+    let uniforms = render.remove_resource::<ViewUniforms>().unwrap();
+    let absent_uniforms = ViewUniforms::from_world(render);
+    render.insert_resource(absent_uniforms);
+    prepare.run(render);
+    assert_eq!(readiness(render), Ok(GradientReadiness::Waiting));
+    assert!(render.resource::<GradientMeta>().view_bind_group.is_none());
+    assert!(render.resource::<GradientMeta>().vertices.is_empty());
+    assert!(render.resource::<GradientMeta>().indices.is_empty());
+    assert!(render.get::<GradientBatch>(pair.0).is_some());
+    assert_eq!(
+        render.resource::<ViewSortedRenderPhases<TransparentUi>>()[&phase].items[&pair].batch_range,
+        0..0,
+    );
+    render.insert_resource(uniforms);
+    prepare.run(render);
+    assert_eq!(readiness(render), Ok(GradientReadiness::Ready));
+    println!("gradient compositing missing current view binding: old batch cannot qualify");
+
+    for clip in [
+        CalculatedClip::FullyClipped,
+        CalculatedClip::Rects(
+            [bevy_ui::CalculatedClipRect {
+                rect: Rect::new(80.0, -40.0, 80.0, 40.0),
+                world_to_clip_local: Affine2::IDENTITY,
+            }]
+            .into_iter()
+            .collect(),
+        ),
+    ] {
+        render
+            .resource_mut::<ExtractedGradients>()
+            .items
+            .get_mut(&pair.1)
+            .unwrap()
+            .1
+            .get_mut(&pair.0)
+            .unwrap()
+            .clip = Some(clip);
+        prepare.run(render);
+        assert_eq!(readiness(render), Ok(GradientReadiness::NoOp));
+        assert!(render.resource::<GradientMeta>().indices.is_empty());
+        assert!(
+            render.resource::<ViewSortedRenderPhases<TransparentUi>>()[&phase].items[&pair]
+                .batch_range
+                .is_empty()
+        );
+    }
+    println!("gradient compositing actual empty clip and zero-area polygon: NoOp");
+
+    let original_geometry = {
+        let mut extracted = render.resource_mut::<ExtractedGradients>();
+        let gradient = extracted
+            .items
+            .get_mut(&pair.1)
+            .unwrap()
+            .1
+            .get_mut(&pair.0)
+            .unwrap();
+        let original = (gradient.rect, gradient.transform);
+        gradient.rect = Rect::new(0.0, 0.0, f32::MAX, 80.0);
+        gradient.transform = Affine2::from_scale(Vec2::new(4.0, 1.0));
+        gradient.clip = Some(CalculatedClip::FullyClipped);
+        original
+    };
+    prepare.run(render);
+    assert_eq!(readiness(render), Err(GradientQueryError::Invalid));
+    assert!(render.resource::<GradientMeta>().vertices.is_empty());
+    assert!(render.resource::<GradientMeta>().indices.is_empty());
+    assert!(
+        render.resource::<ViewSortedRenderPhases<TransparentUi>>()[&phase].items[&pair]
+            .batch_range
+            .is_empty()
+    );
+    println!(
+        "gradient compositing overflowed physical corners remain Invalid before full clipping"
+    );
+    {
+        let mut extracted = render.resource_mut::<ExtractedGradients>();
+        let gradient = extracted
+            .items
+            .get_mut(&pair.1)
+            .unwrap()
+            .1
+            .get_mut(&pair.0)
+            .unwrap();
+        (gradient.rect, gradient.transform) = original_geometry;
+    }
+
+    {
+        let mut extracted = render.resource_mut::<ExtractedGradients>();
+        let gradient = extracted
+            .items
+            .get_mut(&pair.1)
+            .unwrap()
+            .1
+            .get_mut(&pair.0)
+            .unwrap();
+        gradient.resolved_gradient = ResolvedGradient::InvalidRadial(RadialNumericError::Radius);
+    }
+    prepare.run(render);
+    assert_eq!(readiness(render), Err(GradientQueryError::Invalid));
+    assert!(render.resource::<GradientMeta>().indices.is_empty());
+    println!("gradient compositing invalid radial remains error under empty clipping");
+    {
+        let mut extracted = render.resource_mut::<ExtractedGradients>();
+        let gradient = extracted
+            .items
+            .get_mut(&pair.1)
+            .unwrap()
+            .1
+            .get_mut(&pair.0)
+            .unwrap();
+        gradient.resolved_gradient = ResolvedGradient::RadialNormalized {
+            center: Vec2::ZERO,
+            radii: Vec2::new(20.0, 60.0),
+        };
+        gradient.clip = None;
+    }
+    prepare.run(render);
+    assert_eq!(readiness(render), Ok(GradientReadiness::Ready));
+
+    let stops = {
+        let mut extracted = render.resource_mut::<ExtractedGradients>();
+        mem::take(
+            &mut extracted
+                .items
+                .get_mut(&pair.1)
+                .unwrap()
+                .1
+                .get_mut(&pair.0)
+                .unwrap()
+                .stops,
+        )
+    };
+    prepare.run(render);
+    assert_eq!(readiness(render), Ok(GradientReadiness::NoOp));
+    assert!(render.resource::<GradientMeta>().indices.is_empty());
+    render
+        .resource_mut::<ExtractedGradients>()
+        .items
+        .get_mut(&pair.1)
+        .unwrap()
+        .1
+        .get_mut(&pair.0)
+        .unwrap()
+        .stops = stops;
+
+    let duplicate_phase = RetainedViewEntity::new(pair.1, None, 3);
+    {
+        let mut phases = render.resource_mut::<ViewSortedRenderPhases<TransparentUi>>();
+        let original = &phases[&phase].items[&pair];
+        let duplicate = TransparentUi {
+            entity: original.entity,
+            sort_key: original.sort_key,
+            draw_function: original.draw_function,
+            pipeline: original.pipeline,
+            batch_range: 9..10,
+            extra_index: PhaseItemExtraIndex::None,
+            indexed: true,
+        };
+        phases.prepare_for_new_frame(duplicate_phase);
+        phases
+            .get_mut(&duplicate_phase)
+            .unwrap()
+            .add_transient(duplicate);
+    }
+    prepare.run(render);
+    assert_eq!(readiness(render), Err(GradientQueryError::Invalid));
+    let phases = render.resource::<ViewSortedRenderPhases<TransparentUi>>();
+    for phase in [phase, duplicate_phase] {
+        assert!(phases[&phase].items[&pair].batch_range.is_empty());
+    }
+    assert!(render.resource::<GradientMeta>().indices.is_empty());
+    render
+        .resource_mut::<ViewSortedRenderPhases<TransparentUi>>()
+        .remove(&duplicate_phase);
+    prepare.run(render);
+    assert_eq!(readiness(render), Ok(GradientReadiness::Ready));
+    println!("gradient compositing duplicate pair: every phase invalid, next pass recovers");
+
+    // The same item can move to the group's local phase; replay does not copy it.
+    let group_phase = RetainedViewEntity::new(pair.1, None, 4);
+    {
+        let mut phases = render.resource_mut::<ViewSortedRenderPhases<TransparentUi>>();
+        let original = phases
+            .get_mut(&phase)
+            .unwrap()
+            .items
+            .shift_remove(&pair)
+            .unwrap();
+        phases.prepare_for_new_frame(group_phase);
+        phases
+            .get_mut(&group_phase)
+            .unwrap()
+            .add_transient(original);
+    }
+    prepare.run(render);
+    let phases = render.resource::<ViewSortedRenderPhases<TransparentUi>>();
+    assert_eq!(
+        gradient_readiness(
+            render,
+            group_phase,
+            local,
+            &phases[&group_phase].items[&pair],
+            camera
+        ),
+        Ok(GradientReadiness::Ready),
+    );
+    println!("gradient compositing moved original pair: new phase Ready");
 }

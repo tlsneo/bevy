@@ -79,6 +79,9 @@ struct BoxShadowVertex {
     radius: [[f32; 4]; 2],
     blur: f32,
     bounds: [f32; 2],
+    flags: u32,
+    hole_center_size: [f32; 4],
+    hole_radius: [[f32; 4]; 2],
 }
 
 #[derive(Component)]
@@ -156,6 +159,13 @@ impl SpecializedRenderPipeline for BoxShadowPipeline {
                 VertexFormat::Float32,
                 // outer size
                 VertexFormat::Float32x2,
+                // shadow mode and empty hole
+                VertexFormat::Uint32,
+                // hole center and size
+                VertexFormat::Float32x4,
+                // hole radius x and y values
+                VertexFormat::Float32x4,
+                VertexFormat::Float32x4,
             ],
         );
         let shader_defs = vec![ShaderDefVal::UInt("SHADOW_SAMPLES".into(), key.samples)];
@@ -184,8 +194,362 @@ impl SpecializedRenderPipeline for BoxShadowPipeline {
     }
 }
 
+/// The actual native shadow mode. Invalid inset geometry remains observable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BoxShadowKind {
+    /// The original outer-shadow geometry and shader.
+    Outer,
+    /// Padding-box coverage minus this hole; absence means a truly empty hole.
+    Inset {
+        /// The prepared hole, or none when the hole has no area.
+        hole: Option<InsetHole>,
+    },
+    /// A visible inset could not be represented by the native geometry or shader.
+    InvalidInset,
+}
+
+/// Shader inputs for an inset hole, constructed only by native extraction.
+/// Positive-blur inputs are normalized by the effective sigma; hard-edge inputs
+/// remain in padding-box-local physical coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InsetHole {
+    center: Vec2,
+    size: Vec2,
+    radius: ResolvedBorderRadius,
+}
+
+#[derive(Debug)]
+struct InsetGeometry {
+    transform: Affine2,
+    size: Vec2,
+    radius: ResolvedBorderRadius,
+    blur: f32,
+    hole: Option<InsetHole>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InsetGeometryError {
+    NonFinite,
+    Unrepresentable,
+}
+
+fn inset_finite(value: f64) -> Result<f32, InsetGeometryError> {
+    let value = value as f32;
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or(InsetGeometryError::Unrepresentable)
+}
+
+fn inset_length(value: Val, context: &ValContext, basis: f32) -> Result<f64, InsetGeometryError> {
+    // Keep the original units, but do the inset geometry arithmetic before
+    // narrowing so a physical product cannot silently overflow or cancel.
+    let length = match value {
+        Val::Px(value) => f64::from(value) * f64::from(context.scale_factor),
+        Val::Percent(value) => f64::from(value) * f64::from(basis) / 100.0,
+        Val::Vw(value) => f64::from(value) * f64::from(context.physical_size.x) / 100.0,
+        Val::Vh(value) => f64::from(value) * f64::from(context.physical_size.y) / 100.0,
+        Val::VMin(value) => {
+            f64::from(value) * f64::from(context.physical_size.min_element()) / 100.0
+        }
+        Val::VMax(value) => {
+            f64::from(value) * f64::from(context.physical_size.max_element()) / 100.0
+        }
+        Val::Em(value) => {
+            f64::from(value) * f64::from(context.em_size) * f64::from(context.scale_factor)
+        }
+        Val::Rem(value) => {
+            f64::from(value) * f64::from(context.rem_size) * f64::from(context.scale_factor)
+        }
+        Val::Calc { calc, scalar } => f64::from(calc.resolve(context, basis).0) * f64::from(scalar),
+        _ => 0.0,
+    };
+    length
+        .is_finite()
+        .then_some(length)
+        .ok_or(InsetGeometryError::NonFinite)
+}
+
+fn inset_size(size: [f64; 2]) -> Result<Vec2, InsetGeometryError> {
+    let size = Vec2::new(inset_finite(size[0])?, inset_finite(size[1])?);
+    if size
+        .to_array()
+        .into_iter()
+        .all(|axis| axis > 0.0 && (axis * 0.5).is_normal())
+    {
+        Ok(size)
+    } else {
+        Err(InsetGeometryError::Unrepresentable)
+    }
+}
+
+fn inset_radii(
+    radii: [[f64; 2]; 4],
+    size: [f64; 2],
+    divisor: f64,
+) -> Result<ResolvedBorderRadius, InsetGeometryError> {
+    let mut result = [Vec2::ZERO; 4];
+    for (index, radius) in radii.into_iter().enumerate() {
+        let radius = [
+            radius[0].clamp(0.0, size[0] * 0.5),
+            radius[1].clamp(0.0, size[1] * 0.5),
+        ];
+        if radius[0] == 0.0 || radius[1] == 0.0 {
+            continue;
+        }
+        result[index] = Vec2::new(
+            inset_finite(radius[0] / divisor)?,
+            inset_finite(radius[1] / divisor)?,
+        );
+        if !result[index]
+            .to_array()
+            .into_iter()
+            .all(|axis| axis.is_normal() && axis > 0.0)
+        {
+            return Err(InsetGeometryError::Unrepresentable);
+        }
+    }
+    Ok(ResolvedBorderRadius {
+        top_left: result[0],
+        top_right: result[1],
+        bottom_right: result[2],
+        bottom_left: result[3],
+    })
+}
+
+fn inset_aa_domain(
+    padding_size: Vec2,
+    center: Vec2,
+    size: Vec2,
+    radius: ResolvedBorderRadius,
+) -> Result<(), InsetGeometryError> {
+    // Preserve the shared SDF exactly. Only its selected ellipse branch must
+    // support reciprocal squared radii and the actual derivative arithmetic.
+    let lower = -0.5 * padding_size - center;
+    let upper = 0.5 * padding_size - center;
+    if !lower.is_finite() || !upper.is_finite() {
+        return Err(InsetGeometryError::Unrepresentable);
+    }
+    for (corner, positive) in [
+        (radius.top_left, [false, false]),
+        (radius.top_right, [true, false]),
+        (radius.bottom_right, [true, true]),
+        (radius.bottom_left, [false, true]),
+    ] {
+        if corner == Vec2::ZERO {
+            continue;
+        }
+        let mut q_min = Vec2::ZERO;
+        let mut q_max = Vec2::ZERO;
+        let mut uses_ellipse = true;
+        for axis in 0..2 {
+            let (near, far) = if positive[axis] {
+                (lower[axis].max(0.0), upper[axis])
+            } else {
+                (-upper[axis].min(0.0), -lower[axis])
+            };
+            // This corner's quadrant does not intersect the actual padding box.
+            if far < 0.0 {
+                uses_ellipse = false;
+                break;
+            }
+            q_max[axis] = (far - 0.5 * size[axis]) + corner[axis];
+            if !q_max[axis].is_finite() {
+                return Err(InsetGeometryError::Unrepresentable);
+            }
+            if q_max[axis] <= 0.0 {
+                uses_ellipse = false;
+                break;
+            }
+            let low = (near - 0.5 * size[axis]) + corner[axis];
+            // q is an f32 addition to radius. If its interval crosses zero,
+            // the next f32 below radius bounds the smallest positive result.
+            q_min[axis] = if low > 0.0 {
+                low
+            } else {
+                corner[axis] - corner[axis].next_down()
+            };
+        }
+        if !uses_ellipse {
+            continue;
+        }
+        let square = corner * corner;
+        let inv_square = Vec2::ONE / square;
+        if !square.to_array().into_iter().all(f32::is_normal)
+            || !inv_square.to_array().into_iter().all(f32::is_normal)
+        {
+            return Err(InsetGeometryError::Unrepresentable);
+        }
+        let p_r = q_max * inv_square;
+        let d_g = 2.0 * p_r;
+        let min_d_g = 2.0 * q_min * inv_square;
+        if !p_r.is_finite()
+            || !q_max.dot(p_r).is_finite()
+            || !d_g.is_finite()
+            || !d_g.dot(d_g).is_finite()
+            || !min_d_g.dot(min_d_g).is_normal()
+        {
+            return Err(InsetGeometryError::Unrepresentable);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_inset_shadow(
+    node: &ComputedNode,
+    style: &bevy_ui::ShadowStyle,
+    target: &ComputedUiRenderTargetInfo,
+    transform: Affine2,
+) -> Result<Option<InsetGeometry>, InsetGeometryError> {
+    let padding = node.padding_box();
+    let border = node.border();
+    let radii = [
+        node.border_radius.top_left,
+        node.border_radius.top_right,
+        node.border_radius.bottom_right,
+        node.border_radius.bottom_left,
+    ];
+    if !padding.min.is_finite()
+        || !padding.max.is_finite()
+        || !border.min_inset.is_finite()
+        || !border.max_inset.is_finite()
+        || border.min_inset.cmplt(Vec2::ZERO).any()
+        || border.max_inset.cmplt(Vec2::ZERO).any()
+        || !transform.is_finite()
+        || !target.scale_factor().is_finite()
+        || target.scale_factor() <= 0.0
+        || radii
+            .iter()
+            .any(|r| !r.is_finite() || r.cmplt(Vec2::ZERO).any())
+    {
+        return Err(InsetGeometryError::NonFinite);
+    }
+    let physical_size = [
+        f64::from(padding.max.x) - f64::from(padding.min.x),
+        f64::from(padding.max.y) - f64::from(padding.min.y),
+    ];
+    if physical_size.into_iter().any(|axis| axis <= 0.0) {
+        return Ok(None);
+    }
+    let size = Vec2::new(
+        inset_finite(physical_size[0])?,
+        inset_finite(physical_size[1])?,
+    );
+    let center = Vec2::new(
+        inset_finite((f64::from(padding.min.x) + f64::from(padding.max.x)) * 0.5)?,
+        inset_finite((f64::from(padding.min.y) + f64::from(padding.max.y)) * 0.5)?,
+    );
+    let transform = transform * Affine2::from_translation(center);
+    if !transform.is_finite()
+        || QUAD_VERTEX_POSITIONS
+            .iter()
+            .any(|point| !transform.transform_point2(*point * size).is_finite())
+    {
+        return Err(InsetGeometryError::Unrepresentable);
+    }
+    let context = ValContext::new(
+        target.scale_factor(),
+        target.physical_size().as_vec2(),
+        node.em_size,
+        node.rem_size,
+    );
+    let spread = inset_length(style.spread_radius, &context, node.size().x)?;
+    let offset = [
+        inset_length(style.x_offset, &context, node.size().x)?,
+        inset_length(style.y_offset, &context, node.size().y)?,
+    ];
+    let blur = inset_length(style.blur_radius, &context, node.size().x)?;
+    if blur < 0.0 {
+        return Err(InsetGeometryError::Unrepresentable);
+    }
+    // No item with a real paint bound but no drawable range reaches GO/UB.
+    if blur == 0.0 && spread == 0.0 && offset == [0.0; 2] {
+        return Ok(None);
+    }
+    let size = inset_size(physical_size)?;
+    let padding_radius = crate::shrink_border_radius(node.border_radius, border, size);
+    let corners = [
+        padding_radius.top_left,
+        padding_radius.top_right,
+        padding_radius.bottom_right,
+        padding_radius.bottom_left,
+    ];
+    let padding_radii = corners.map(|radius| [f64::from(radius.x), f64::from(radius.y)]);
+    let radius = inset_radii(padding_radii, physical_size, 1.0)?;
+    inset_aa_domain(size, Vec2::ZERO, size, radius)?;
+    let hole_size = [
+        physical_size[0] - 2.0 * spread,
+        physical_size[1] - 2.0 * spread,
+    ];
+    if hole_size.into_iter().any(|axis| !axis.is_finite()) {
+        return Err(InsetGeometryError::NonFinite);
+    }
+    if hole_size.into_iter().any(|axis| axis <= 0.0) {
+        return Ok(Some(InsetGeometry {
+            transform,
+            size,
+            radius,
+            blur: 0.0,
+            hole: None,
+        }));
+    }
+    let sigma = if blur == 0.0 { 1.0 } else { blur.max(0.01) };
+    let blur = if blur == 0.0 {
+        0.0
+    } else {
+        inset_finite(sigma)?
+    };
+    let hole = {
+        let hole_radii = core::array::from_fn(|i| {
+            // A square padding corner stays square even when the hole expands.
+            if padding_radii[i][0] == 0.0 || padding_radii[i][1] == 0.0 {
+                [0.0; 2]
+            } else {
+                [padding_radii[i][0] - spread, padding_radii[i][1] - spread]
+            }
+        });
+        let hole = InsetHole {
+            center: Vec2::new(
+                inset_finite(offset[0] / sigma)?,
+                inset_finite(offset[1] / sigma)?,
+            ),
+            size: inset_size([hole_size[0] / sigma, hole_size[1] / sigma])?,
+            radius: inset_radii(hole_radii, hole_size, sigma)?,
+        };
+        if blur == 0.0 {
+            inset_aa_domain(size, hole.center, hole.size, hole.radius)?;
+        }
+        for axis in 0..2 {
+            // Check the operations actually performed over the current P extent:
+            // point/sigma - center, its H boundaries, and the [-3,3] integration row.
+            let extent = f64::from(size[axis]) * 0.5 / sigma;
+            inset_finite(extent)?;
+            let center = f64::from(hole.center[axis]);
+            let half = f64::from(hole.size[axis]) * 0.5;
+            for point in [-extent, extent] {
+                let relative = f64::from(inset_finite(point - center)?);
+                inset_finite(relative - half)?;
+                inset_finite(relative + half)?;
+                if blur > 0.0 {
+                    inset_finite(relative - 3.0)?;
+                    inset_finite(relative + 3.0)?;
+                }
+            }
+        }
+        Some(hole)
+    };
+    Ok(Some(InsetGeometry {
+        transform,
+        size,
+        radius,
+        blur,
+        hole,
+    }))
+}
+
 /// Description of a shadow to be sorted and queued for rendering
 pub struct ExtractedBoxShadow {
+    pub kind: BoxShadowKind,
     pub stack_index: u32,
     pub transform: Affine2,
     pub bounds: Vec2,
@@ -317,6 +681,53 @@ pub fn extract_shadows(
                 continue;
             }
 
+            if drop_shadow.inset {
+                let transform = Affine2::from(transform);
+                let resolved = resolve_inset_shadow(uinode, drop_shadow, target, transform);
+                let inset = match resolved {
+                    Ok(None) => continue,
+                    Ok(Some(geometry)) => ExtractedBoxShadow {
+                        kind: BoxShadowKind::Inset {
+                            hole: geometry.hole,
+                        },
+                        stack_index,
+                        transform: geometry.transform,
+                        bounds: geometry.size,
+                        clip: clip.cloned(),
+                        color: drop_shadow.color.into(),
+                        radius: geometry.radius,
+                        blur_radius: geometry.blur,
+                        size: geometry.size,
+                    },
+                    Err(reason) => {
+                        tracing::warn!(
+                            ?entity,
+                            ?reason,
+                            "inset shadow geometry is not representable"
+                        );
+                        ExtractedBoxShadow {
+                            kind: BoxShadowKind::InvalidInset,
+                            stack_index,
+                            transform,
+                            bounds: uinode.size(),
+                            clip: clip.cloned(),
+                            color: drop_shadow.color.into(),
+                            radius: uinode.border_radius,
+                            blur_radius: 0.0,
+                            size: uinode.size(),
+                        }
+                    }
+                };
+                nodes_processed_this_frame.insert(main_entity);
+                extracted_box_shadows
+                    .box_shadows
+                    .entry(main_entity)
+                    .or_insert_with(|| (extracted_camera_entity, Default::default()))
+                    .1
+                    .insert(commands.spawn_empty().id(), inset);
+                continue;
+            }
+
             let resolve_val = |val: Val, base, scale_factor| {
                 val.resolve(
                     &ValContext {
@@ -363,6 +774,7 @@ pub fn extract_shadows(
                 .insert(
                     commands.spawn_empty().id(),
                     ExtractedBoxShadow {
+                        kind: BoxShadowKind::Outer,
                         stack_index,
                         transform: Affine2::from(transform) * Affine2::from_translation(offset),
                         color: drop_shadow.color.into(),
@@ -457,7 +869,13 @@ pub fn queue_shadows(
                 pipeline: *pipeline,
                 entity: (*entity, *main_entity),
                 sort_key: FloatOrd(
-                    extracted_shadow.stack_index as f32 + stack_z_offsets::BOX_SHADOW,
+                    extracted_shadow.stack_index as f32
+                        + match extracted_shadow.kind {
+                            BoxShadowKind::Outer => stack_z_offsets::BOX_SHADOW,
+                            BoxShadowKind::Inset { .. } | BoxShadowKind::InvalidInset => {
+                                stack_z_offsets::INSET_SHADOW
+                            }
+                        },
                 ),
 
                 batch_range: 0..0,
@@ -480,11 +898,23 @@ pub fn prepare_shadows(
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     mut previous_len: Local<usize>,
 ) {
+    ui_meta.vertices.clear();
+    ui_meta.indices.clear();
+    ui_meta.view_bind_group = None;
+    for phase in phases.values_mut() {
+        for item in phase.items.values_mut() {
+            if extracted_shadows
+                .box_shadows
+                .get(&item.main_entity())
+                .is_some_and(|(_, entries)| entries.contains_key(&item.entity()))
+            {
+                item.batch_range = 0..0;
+            }
+        }
+    }
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
         let mut batches: Vec<(Entity, UiShadowsBatch)> = Vec::with_capacity(*previous_len);
 
-        ui_meta.vertices.clear();
-        ui_meta.indices.clear();
         ui_meta.view_bind_group = Some(render_device.create_bind_group(
             "box_shadow_view_bind_group",
             &pipeline_cache.get_bind_group_layout(&box_shadow_pipeline.view_layout),
@@ -513,12 +943,20 @@ pub fn prepare_shadows(
                 // Initialize the batch range to be zero-length initially.
                 // We'll extend it as we accumulate items into this batch.
                 item.batch_range = (item_index as u32)..(item_index as u32);
+                if matches!(box_shadow.kind, BoxShadowKind::InvalidInset) {
+                    continue;
+                }
                 let rect_size = box_shadow.bounds;
 
                 // Specify the corners of the node
                 let positions = QUAD_VERTEX_POSITIONS
                     .map(|pos| box_shadow.transform.transform_point2(pos * rect_size));
 
+                if !matches!(box_shadow.kind, BoxShadowKind::Outer)
+                    && positions.iter().any(|point| !point.is_finite())
+                {
+                    continue;
+                }
                 let uvs = [
                     Vec2::ZERO,
                     Vec2::new(box_shadow.bounds.x, 0.),
@@ -537,9 +975,36 @@ pub fn prepare_shadows(
                     ],
                     Vec2::lerp,
                 );
-                if vertices.is_empty() {
+                if vertices.len() < 3 {
                     continue;
                 }
+                let inset = !matches!(box_shadow.kind, BoxShadowKind::Outer);
+                let positive_area = |i: u32| {
+                    if !inset {
+                        return true;
+                    }
+                    let origin = vertices[0].0.as_dvec2();
+                    let left = vertices[i as usize].0.as_dvec2() - origin;
+                    let right = vertices[i as usize + 1].0.as_dvec2() - origin;
+                    left.perp_dot(right).abs() > 0.0
+                };
+                let index_count = 3
+                    * (1..vertices.len() as u32 - 1)
+                        .filter(|&i| positive_area(i))
+                        .count() as u32;
+                if index_count == 0 {
+                    continue;
+                }
+                let (flags, hole_center_size, hole_radius) = match box_shadow.kind {
+                    BoxShadowKind::Outer => (0, [0.0; 4], [[0.0; 4]; 2]),
+                    BoxShadowKind::Inset { hole: None } => (3, [0.0; 4], [[0.0; 4]; 2]),
+                    BoxShadowKind::Inset { hole: Some(hole) } => (
+                        1,
+                        [hole.center.x, hole.center.y, hole.size.x, hole.size.y],
+                        hole.radius.into(),
+                    ),
+                    BoxShadowKind::InvalidInset => unreachable!(),
+                };
 
                 for vertex in &vertices {
                     ui_meta.vertices.push(BoxShadowVertex {
@@ -550,16 +1015,17 @@ pub fn prepare_shadows(
                         radius: box_shadow.radius.into(),
                         blur: box_shadow.blur_radius,
                         bounds: rect_size.into(),
+                        flags,
+                        hole_center_size,
+                        hole_radius,
                     });
                 }
 
-                for i in 1..vertices.len() as u32 - 1 {
+                for i in (1..vertices.len() as u32 - 1).filter(|&i| positive_area(i)) {
                     ui_meta.indices.push(indices_index);
                     ui_meta.indices.push(indices_index + i);
                     ui_meta.indices.push(indices_index + i + 1);
                 }
-
-                let index_count = 3 * (vertices.len() as u32 - 2);
 
                 batches.push((
                     item.entity(),
@@ -641,3 +1107,6 @@ impl<P: PhaseItem> RenderCommand<P> for DrawBoxShadow {
         RenderCommandResult::Success
     }
 }
+
+#[cfg(test)]
+mod tests;

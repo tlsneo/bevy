@@ -3366,6 +3366,7 @@ impl BoxShadow {
             y_offset,
             spread_radius,
             blur_radius,
+            inset: false,
         }])
     }
 }
@@ -3397,6 +3398,9 @@ pub struct ShadowStyle {
     pub spread_radius: Val,
     /// Blurriness of the shadow
     pub blur_radius: Val,
+    /// Draw inside the node's padding box instead of behind its border box.
+    #[cfg_attr(feature = "serialize", serde(default))]
+    pub inset: bool,
 }
 
 impl Default for ShadowStyle {
@@ -3407,6 +3411,7 @@ impl Default for ShadowStyle {
             y_offset: Val::Percent(20.),
             spread_radius: Val::ZERO,
             blur_radius: Val::Percent(10.),
+            inset: false,
         }
     }
 }

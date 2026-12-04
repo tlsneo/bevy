@@ -130,6 +130,7 @@ pub mod stack_z_offsets {
     pub const BACKGROUND_COLOR: f32 = 0.0;
     pub const BORDER: f32 = 0.01;
     pub const GRADIENT: f32 = 0.02;
+    pub const INSET_SHADOW: f32 = 0.025;
     pub const BORDER_GRADIENT: f32 = 0.03;
     pub const IMAGE: f32 = 0.04;
     pub const MATERIAL: f32 = 0.05;

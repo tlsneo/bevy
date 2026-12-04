@@ -213,6 +213,7 @@ fn setup(mut commands: Commands, app_settings: Res<AppSettings>) {
                 y_offset: px(app_settings.y_offset),
                 spread_radius: px(app_settings.spread),
                 blur_radius: px(app_settings.blur),
+                inset: false,
             }])
             ShadowNode
         ]
@@ -484,5 +485,6 @@ fn make_shadow(color: Color, x_offset: f32, y_offset: f32, spread: f32, blur: f3
         y_offset: px(y_offset),
         spread_radius: px(spread),
         blur_radius: px(blur),
+        inset: false,
     }
 }

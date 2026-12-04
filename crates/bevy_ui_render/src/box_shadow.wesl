@@ -1,7 +1,7 @@
 import bevy_render::view::View;
 import bevy_render::globals::Globals;
 import package::ui::{
-    select_corner_radius
+    select_corner_radius, sd_rounded_box, antialias
 };
 
 const PI: f32 = 3.14159265358979323846;
@@ -17,6 +17,10 @@ struct BoxShadowVertexOutput {
     @location(3) @interpolate(flat) radius_x: vec4<f32>,
     @location(4) @interpolate(flat) radius_y: vec4<f32>,
     @location(5) @interpolate(flat) blur: f32,
+    @location(6) @interpolate(flat) flags: u32,
+    @location(7) @interpolate(flat) hole_center_size: vec4<f32>,
+    @location(8) @interpolate(flat) hole_radius_x: vec4<f32>,
+    @location(9) @interpolate(flat) hole_radius_y: vec4<f32>,
 }
 
 fn gaussian(x: f32, sigma: f32) -> f32 {
@@ -69,6 +73,73 @@ fn roundedBoxShadow(
     return value;
 }
 
+// The original erf polynomial, with saturation only where its correction
+// is already smaller than half an f32 ULP. This avoids enormous squares.
+fn inset_erf(value: f32) -> f32 {
+    let a = abs(value);
+    if a >= 8.0 { return sign(value); }
+    var result = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    result = result * result;
+    return sign(value) * (1.0 - 1.0 / (result * result));
+}
+
+fn inset_corner_cut(depth: f32, radius: vec2<f32>) -> f32 {
+    if min(radius.x, radius.y) <= 0.0 || depth >= radius.y { return 0.0; }
+    let u = clamp(depth / radius.y, 0.0, 1.0);
+    return radius.x * (1.0 - sqrt(u * (2.0 - u)));
+}
+
+fn horizontal_inset_hole_integral(
+    point: vec2<f32>,
+    row_y: f32,
+    half_size: vec2<f32>,
+    radius_x: vec4<f32>,
+    radius_y: vec4<f32>,
+) -> f32 {
+    if abs(row_y) >= half_size.y { return 0.0; }
+    let left = select(vec2(radius_x.x, radius_y.x), vec2(radius_x.w, radius_y.w), row_y > 0.0);
+    let right = select(vec2(radius_x.y, radius_y.y), vec2(radius_x.z, radius_y.z), row_y > 0.0);
+    let depth = half_size.y - abs(row_y);
+    let low = -half_size.x + inset_corner_cut(depth, left);
+    let high = half_size.x - inset_corner_cut(depth, right);
+    return max(0.0, 0.5 * (inset_erf((point.x - low) * sqrt(0.5))
+        - inset_erf((point.x - high) * sqrt(0.5))));
+}
+
+fn inset_rounded_coverage(
+    point: vec2<f32>, size: vec2<f32>, radius_x: vec4<f32>, radius_y: vec4<f32>,
+) -> f32 {
+    return antialias(sd_rounded_box(point, size, radius_x, radius_y));
+}
+
+fn inset_shadow_coverage(input: BoxShadowVertexOutput) -> f32 {
+    let padding_coverage = inset_rounded_coverage(input.point, input.size, input.radius_x, input.radius_y);
+    if (input.flags & 2u) != 0u { return padding_coverage; }
+    if input.blur == 0.0 {
+        let hole_coverage = inset_rounded_coverage(
+            input.point - input.hole_center_size.xy, input.hole_center_size.zw,
+            input.hole_radius_x, input.hole_radius_y,
+        );
+        // The shared signed-distance difference, including coincident AA edges.
+        return max(padding_coverage - min(padding_coverage, hole_coverage), 0.0);
+    }
+    let q = input.point / input.blur - input.hole_center_size.xy;
+    let h = 0.5 * input.hole_center_size.zw;
+    let start = max(-3.0, q.y - h.y);
+    let end = min(3.0, q.y + h.y);
+    if end <= start { return padding_coverage; }
+    let step = (end - start) / f32(SAMPLES);
+    var hole_coverage = 0.0;
+    for (var i = 0u; i < SAMPLES; i++) {
+        let z = start + (f32(i) + 0.5) * step;
+        let horizontal = horizontal_inset_hole_integral(
+            q, q.y - z, h, input.hole_radius_x, input.hole_radius_y,
+        );
+        hole_coverage += horizontal * exp(-0.5 * z * z) / sqrt(2.0 * PI) * step;
+    }
+    return padding_coverage * (1.0 - clamp(hole_coverage, 0.0, 1.0));
+}
+
 @vertex
 fn vertex(
     @location(0) vertex_position: vec3<f32>,
@@ -79,6 +150,10 @@ fn vertex(
     @location(5) radius_y: vec4<f32>,
     @location(6) blur: f32,
     @location(7) bounds: vec2<f32>,
+    @location(8) flags: u32,
+    @location(9) hole_center_size: vec4<f32>,
+    @location(10) hole_radius_x: vec4<f32>,
+    @location(11) hole_radius_y: vec4<f32>,
 ) -> BoxShadowVertexOutput {
     var out: BoxShadowVertexOutput;
     out.position = view.clip_from_world * vec4(vertex_position, 1.0);
@@ -88,6 +163,10 @@ fn vertex(
     out.radius_x = radius_x;
     out.radius_y = radius_y;
     out.blur = blur;
+    out.flags = flags;
+    out.hole_center_size = hole_center_size;
+    out.hole_radius_x = hole_radius_x;
+    out.hole_radius_y = hole_radius_y;
     return out;
 }
 
@@ -95,6 +174,9 @@ fn vertex(
 fn fragment(
     in: BoxShadowVertexOutput,
 ) -> @location(0) vec4<f32> {
+    if (in.flags & 1u) != 0u {
+        return vec4(in.color.rgb, in.color.a * inset_shadow_coverage(in));
+    }
     let g = in.color.a * roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, max(in.blur, 0.01), in.radius_x, in.radius_y);
     return vec4(in.color.rgb, g);
 }

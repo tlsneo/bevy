@@ -1,5 +1,5 @@
 use core::{
-    f32::consts::{FRAC_PI_2, TAU},
+    f32::consts::{FRAC_PI_2, PI, TAU},
     hash::Hash,
     ops::Range,
 };
@@ -35,7 +35,7 @@ use bevy_sprite::BorderRect;
 use bevy_ui::{
     BackgroundGradient, BorderGradient, ColorStop, ComputedStackIndex, ComputedUiRenderTargetInfo,
     ConicGradient, Gradient, InterpolationColorSpace, LinearGradient, RadialGradient,
-    ResolvedBorderRadius, Val, ValContext,
+    RadialGradientShape, ResolvedBorderRadius, Val, ValContext,
 };
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
@@ -223,10 +223,167 @@ impl SpecializedRenderPipeline for GradientPipeline {
     }
 }
 
+const NORMALIZED_RADIAL: u32 = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadialNumericError {
+    Geometry,
+    Radius,
+}
+
 pub enum ResolvedGradient {
     Linear { angle: f32 },
     Conic { center: Vec2, start: f32 },
     Radial { center: Vec2, size: Vec2 },
+    RadialNormalized { center: Vec2, radii: Vec2 },
+    InvalidRadial(RadialNumericError),
+}
+
+fn resolve_explicit_radial_radius(
+    value: Val,
+    axis_size: f32,
+    scale_factor: f32,
+) -> Result<f32, RadialNumericError> {
+    let physical = match value {
+        Val::Px(radius) => f64::from(radius) * f64::from(scale_factor),
+        Val::Percent(percent) => f64::from(axis_size) * f64::from(percent) / 100.0,
+        _ => unreachable!("normalized radial axes are explicit pixels or percentages"),
+    };
+    let radius = physical as f32;
+    if radius.is_normal() && radius > 0.0 {
+        Ok(radius)
+    } else {
+        Err(RadialNumericError::Radius)
+    }
+}
+
+fn resolve_normalized_radial(
+    center: Vec2,
+    axes: [Val; 2],
+    size: Vec2,
+    scale_factor: f32,
+    stops: &[ColorStop],
+) -> Result<(ResolvedGradient, Vec<(LinearRgba, f32, f32)>), RadialNumericError> {
+    if !center.is_finite() || !size.is_finite() {
+        return Err(RadialNumericError::Geometry);
+    }
+    let radii = Vec2::new(
+        resolve_explicit_radial_radius(axes[0], size.x, scale_factor)?,
+        resolve_explicit_radial_radius(axes[1], size.y, scale_factor)?,
+    );
+    let mut resolved_stops: Vec<_> = stops
+        .iter()
+        .map(|stop| {
+            let Val::Percent(percent) = stop.point else {
+                unreachable!("normalized radial stops are explicit percentages");
+            };
+            (
+                stop.color.to_linear(),
+                (f64::from(percent) / 100.0) as f32,
+                stop.hint,
+            )
+        })
+        .collect();
+    resolved_stops.sort_by_key(|(_, point, _)| FloatOrd(*point));
+    Ok((
+        ResolvedGradient::RadialNormalized { center, radii },
+        resolved_stops,
+    ))
+}
+
+fn normalized_gradient_position(position: f32) -> f32 {
+    if position.abs() < f32::MIN_POSITIVE {
+        0.0
+    } else {
+        position
+    }
+}
+
+fn for_each_gradient_segment(
+    stops: &[(LinearRgba, f32, f32)],
+    mut emit: impl FnMut((LinearRgba, f32, f32), (LinearRgba, f32, f32), u32),
+) {
+    let stop_at = |index: usize| {
+        let (color, position, hint) = stops[index];
+        (color, normalized_gradient_position(position), hint)
+    };
+    let first = stop_at(0);
+    let mut previous_last = first;
+    let mut next = 1;
+    while next < stops.len() && stop_at(next).1 == first.1 {
+        previous_last = stop_at(next);
+        next += 1;
+    }
+
+    if next == stops.len() {
+        emit(
+            first,
+            previous_last,
+            shader_flags::FILL_START | shader_flags::FILL_END,
+        );
+        return;
+    }
+
+    let mut interval_flags = if next == 1 {
+        shader_flags::FILL_START
+    } else {
+        emit(first, first, shader_flags::FILL_START);
+        0
+    };
+    while next < stops.len() {
+        let run_start = next;
+        let next_first = stop_at(next);
+        let mut next_last = next_first;
+        next += 1;
+        while next < stops.len() && stop_at(next).1 == next_first.1 {
+            next_last = stop_at(next);
+            next += 1;
+        }
+        let final_run = next == stops.len();
+        let repeated = next - run_start > 1;
+        if final_run && !repeated {
+            interval_flags |= shader_flags::FILL_END;
+        }
+        emit(previous_last, next_first, interval_flags);
+        if final_run && repeated {
+            emit(next_last, next_last, shader_flags::FILL_END);
+        }
+        previous_last = next_last;
+        interval_flags = 0;
+    }
+}
+
+fn linear_gradient_origin(angle: f32, size: Vec2) -> ([f32; 2], [f32; 2]) {
+    let direction = [sin(angle), -cos(angle)];
+    let half_size = 0.5 * size;
+    let origin = [
+        if direction[0] >= 0.0 {
+            -half_size.x
+        } else {
+            half_size.x
+        },
+        if direction[1] >= 0.0 {
+            -half_size.y
+        } else {
+            half_size.y
+        },
+    ];
+    (origin, direction)
+}
+
+fn conic_start_direction(start: f32) -> [f32; 2] {
+    let start = start.rem_euclid(TAU);
+    if start == 0.0 || start == TAU {
+        [0.0, -1.0]
+    } else if start == FRAC_PI_2 {
+        [1.0, 0.0]
+    } else if start == PI {
+        [0.0, 1.0]
+    } else if start == 3.0 * FRAC_PI_2 {
+        [-1.0, 0.0]
+    } else {
+        [sin(start), -cos(start)]
+    }
 }
 
 pub struct ExtractedGradient {
@@ -437,8 +594,8 @@ pub fn extract_gradients(
             continue;
         };
 
-        // Skip invisible images
-        if !inherited_visibility.get() {
+        // Empty nodes have no output, including any previously extracted gradient.
+        if !inherited_visibility.get() || uinode.is_empty() {
             continue;
         }
 
@@ -549,12 +706,40 @@ pub fn extract_gradients(
                     }) => {
                         let c = center.resolve(&context, uinode.size);
 
-                        let size = shape.resolve(&context, uinode.size, c);
-
-                        let length = size.x;
-
-                        let computed_stops =
-                            compute_color_stops(stops, &context, length, &mut sorted_stops);
+                        let normalized_axes = match *shape {
+                            RadialGradientShape::Ellipse(
+                                x @ (Val::Px(_) | Val::Percent(_)),
+                                y @ (Val::Px(_) | Val::Percent(_)),
+                            ) if stops.iter().all(|stop| {
+                                matches!(stop.point, Val::Percent(percent) if percent.is_finite() && (0.0..=100.0).contains(&percent))
+                            }) => Some([x, y]),
+                            _ => None,
+                        };
+                        let (resolved_gradient, computed_stops) =
+                            if let Some(axes) = normalized_axes {
+                                match resolve_normalized_radial(
+                                    c,
+                                    axes,
+                                    uinode.size,
+                                    target.scale_factor(),
+                                    stops,
+                                ) {
+                                    Ok(resolved) => resolved,
+                                    Err(reason) => {
+                                        tracing::warn!(
+                                            ?entity,
+                                            ?reason,
+                                            "radial gradient geometry is not representable"
+                                        );
+                                        (ResolvedGradient::InvalidRadial(reason), Vec::new())
+                                    }
+                                }
+                            } else {
+                                let size = shape.resolve(&context, uinode.size, c);
+                                let computed_stops =
+                                    compute_color_stops(stops, &context, size.x, &mut sorted_stops);
+                                (ResolvedGradient::Radial { center: c, size }, computed_stops)
+                            };
 
                         extracted_gradients
                             .items
@@ -575,7 +760,7 @@ pub fn extract_gradients(
                                     node_type,
                                     border_radius: uinode.border_radius,
                                     border: uinode.border,
-                                    resolved_gradient: ResolvedGradient::Radial { center: c, size },
+                                    resolved_gradient,
                                     color_space: *color_space,
                                 },
                             );
@@ -837,6 +1022,10 @@ pub fn prepare_gradient(
                     .get(&item.main_entity())
                     .and_then(|(_, subgradients)| subgradients.get(&item.entity()))
                 {
+                    if let ResolvedGradient::InvalidRadial(_) = gradient.resolved_gradient {
+                        *item.batch_range_mut() = 0..0;
+                        continue;
+                    }
                     *item.batch_range_mut() = item_index as u32..item_index as u32 + 1;
                     let uinode_rect = gradient.rect;
 
@@ -857,22 +1046,27 @@ pub fn prepare_gradient(
 
                     let (g_start, g_dir, g_flags) = match gradient.resolved_gradient {
                         ResolvedGradient::Linear { angle } => {
-                            let corner_index = (angle - FRAC_PI_2).rem_euclid(TAU) / FRAC_PI_2;
-                            (
-                                corner_points[corner_index as usize].into(),
-                                // CSS angles increase in a clockwise direction
-                                [sin(angle), -cos(angle)],
-                                0,
-                            )
+                            let (origin, direction) = linear_gradient_origin(angle, rect_size);
+                            (origin, direction, 0)
                         }
-                        ResolvedGradient::Conic { center, start } => {
-                            (center.into(), [start, 0.], shader_flags::CONIC)
-                        }
+                        ResolvedGradient::Conic { center, start } => (
+                            center.into(),
+                            conic_start_direction(start),
+                            shader_flags::CONIC,
+                        ),
                         ResolvedGradient::Radial { center, size } => (
                             center.into(),
                             Vec2::splat(if size.y != 0. { size.x / size.y } else { 1. }).into(),
                             shader_flags::RADIAL,
                         ),
+                        ResolvedGradient::RadialNormalized { center, radii } => (
+                            center.into(),
+                            radii.into(),
+                            shader_flags::RADIAL | NORMALIZED_RADIAL,
+                        ),
+                        ResolvedGradient::InvalidRadial(_) => {
+                            unreachable!("invalid radial items have no batch")
+                        }
                     };
 
                     flags |= g_flags;
@@ -892,64 +1086,50 @@ pub fn prepare_gradient(
                     }
                     let segment_index_count = 3 * (vertices.len() as u32 - 2);
 
-                    let range = 0..gradient.stops.len() - 1;
                     let mut segment_count = 0;
 
-                    for stop_index in range {
-                        let mut start_stop = gradient.stops[stop_index];
-                        let end_stop = gradient.stops[stop_index + 1];
-                        if start_stop.1 == end_stop.1 {
-                            if stop_index == gradient.stops.len() - 2 {
-                                if 0 < segment_count {
-                                    start_stop.0 = LinearRgba::NONE;
-                                }
-                            } else {
-                                continue;
+                    for_each_gradient_segment(
+                        &gradient.stops,
+                        |start_stop, end_stop, fill_flags| {
+                            let start_color =
+                                convert_color_to_space(start_stop.0, gradient.color_space);
+                            let end_color =
+                                convert_color_to_space(end_stop.0, gradient.color_space);
+                            let stop_flags = flags | fill_flags;
+
+                            for &(position, (uv, point)) in &vertices {
+                                ui_meta.vertices.push(UiGradientVertex {
+                                    position: position.extend(0.).into(),
+                                    uv: uv.into(),
+                                    flags: stop_flags,
+                                    radius: gradient.border_radius.into(),
+                                    border: [
+                                        gradient.border.min_inset.x,
+                                        gradient.border.min_inset.y,
+                                        gradient.border.max_inset.x,
+                                        gradient.border.max_inset.y,
+                                    ],
+                                    size: rect_size.xy().into(),
+                                    g_start,
+                                    g_dir,
+                                    point: point.into(),
+                                    start_color,
+                                    start_len: start_stop.1,
+                                    end_len: end_stop.1,
+                                    end_color,
+                                    hint: start_stop.2,
+                                });
                             }
-                        }
-                        let start_color =
-                            convert_color_to_space(start_stop.0, gradient.color_space);
-                        let end_color = convert_color_to_space(end_stop.0, gradient.color_space);
-                        let mut stop_flags = flags;
-                        if 0. < start_stop.1 && (stop_index == 0 || segment_count == 0) {
-                            stop_flags |= shader_flags::FILL_START;
-                        }
-                        if stop_index == gradient.stops.len() - 2 {
-                            stop_flags |= shader_flags::FILL_END;
-                        }
 
-                        for &(position, (uv, point)) in &vertices {
-                            ui_meta.vertices.push(UiGradientVertex {
-                                position: position.extend(0.).into(),
-                                uv: uv.into(),
-                                flags: stop_flags,
-                                radius: gradient.border_radius.into(),
-                                border: [
-                                    gradient.border.min_inset.x,
-                                    gradient.border.min_inset.y,
-                                    gradient.border.max_inset.x,
-                                    gradient.border.max_inset.y,
-                                ],
-                                size: rect_size.xy().into(),
-                                g_start,
-                                g_dir,
-                                point: point.into(),
-                                start_color,
-                                start_len: start_stop.1,
-                                end_len: end_stop.1,
-                                end_color,
-                                hint: start_stop.2,
-                            });
-                        }
-
-                        for i in 1..vertices.len() as u32 - 1 {
-                            ui_meta.indices.push(indices_index);
-                            ui_meta.indices.push(indices_index + i);
-                            ui_meta.indices.push(indices_index + i + 1);
-                        }
-                        indices_index += vertices.len() as u32;
-                        segment_count += 1;
-                    }
+                            for i in 1..vertices.len() as u32 - 1 {
+                                ui_meta.indices.push(indices_index);
+                                ui_meta.indices.push(indices_index + i);
+                                ui_meta.indices.push(indices_index + i + 1);
+                            }
+                            indices_index += vertices.len() as u32;
+                            segment_count += 1;
+                        },
+                    );
 
                     if 0 < segment_count {
                         let vertices_count = segment_index_count * segment_count;
@@ -1030,3 +1210,6 @@ impl<P: PhaseItem> RenderCommand<P> for DrawGradient {
         RenderCommandResult::Success
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -29,6 +29,7 @@ const RIGHT_VERTEX = 2u;
 const BOTTOM_VERTEX = 4u;
 // must align with BORDER_* shader_flags from bevy_ui/render/mod.rs
 const RADIAL: u32 = 16u;
+const NORMALIZED_RADIAL: u32 = 8192u;
 const FILL_START: u32 = 32u;
 const FILL_END: u32 = 64u;
 const CONIC: u32 = 128u;
@@ -109,10 +110,12 @@ fn vertex(
 @fragment
 fn fragment(in: GradientVertexOutput) -> @location(0) vec4<f32> {
     var g_distance: f32;
-    if enabled(in.flags, RADIAL) {
+    if enabled(in.flags, NORMALIZED_RADIAL) {
+        g_distance = normalized_radial_distance(in.point, in.g_start, in.dir);
+    } else if enabled(in.flags, RADIAL) {
         g_distance = radial_distance(in.point, in.g_start, in.dir.x);
     } else if enabled(in.flags, CONIC) {
-        g_distance = conic_distance(in.dir.x, in.point, in.g_start);
+        g_distance = conic_distance(in.dir, in.point, in.g_start);
     } else {
         g_distance = linear_distance(in.point, in.g_start, in.dir);
     }
@@ -158,14 +161,86 @@ fn radial_distance(
     return length(vec2(d.x, d.y * ratio));
 }
 
+fn normalized_radial_distance(
+    point: vec2<f32>,
+    center: vec2<f32>,
+    radii: vec2<f32>,
+) -> f32 {
+    let d = abs(point - center);
+    if any(d > radii) {
+        return 2.0;
+    }
+
+    let radius_bits = bitcast<vec2<u32>>(radii);
+    let large = radius_bits > vec2<u32>(0x7e800000u); // 2^126
+    var numerator = d;
+    var denominator = radii;
+    for (var axis = 0u; axis < 2u; axis += 1u) {
+        if large[axis] {
+            denominator[axis] = bitcast<f32>(radius_bits[axis] - (2u << 23u));
+            let bits = bitcast<u32>(d[axis]);
+            if bits >= 0x01800000u { // 4 * minimum positive normal
+                numerator[axis] = bitcast<f32>(bits - (2u << 23u));
+            } else {
+                numerator[axis] = 0.0;
+            }
+        }
+    }
+
+    var q = numerator / denominator;
+    var rescale = 1.0;
+    if max(q.x, q.y) <= 7.888609052210118e-31 {
+        var enlarged = vec2(0.0);
+        for (var axis = 0u; axis < 2u; axis += 1u) {
+            if large[axis] {
+                if numerator[axis] != 0.0 {
+                    enlarged[axis] = bitcast<f32>(
+                        bitcast<u32>(numerator[axis]) + (24u << 23u)
+                    );
+                }
+            } else {
+                enlarged[axis] = numerator[axis] * 16777216.0;
+            }
+        }
+        q = enlarged / denominator;
+        rescale = 16777216.0;
+    }
+    let m = max(q.x, q.y);
+    if m < 1.1754943508222875e-38 {
+        return 0.0;
+    }
+    let distance = (m * length(q / m)) / rescale;
+    return select(distance, 0.0, distance < 1.1754943508222875e-38);
+}
+
 fn conic_distance(
-    start: f32,
+    start_dir: vec2<f32>,
     point: vec2<f32>,
     center: vec2<f32>,
 ) -> f32 {
     let d = point - center;
-    let angle = atan2(-d.x, d.y) + PI;
-    return (((angle - start) % TAU) + TAU) % TAU;
+    if all(d == vec2(0.0)) {
+        return 0.0;
+    }
+    let cross = start_dir.x * d.y - start_dir.y * d.x;
+    let projection = dot(start_dir, d);
+    if cross == 0.0 {
+        if projection < 0.0 {
+            return PI;
+        }
+        return 0.0;
+    }
+    if projection == 0.0 {
+        if cross > 0.0 {
+            return 0.5 * PI;
+        }
+        return 1.5 * PI;
+    }
+    let angle = atan2(cross, projection);
+    if angle >= 0.0 {
+        return angle;
+    }
+    return min(angle + TAU, bitcast<f32>(bitcast<u32>(TAU) - 1u));
 }
 
 /// Mix the colors, choosing the appropriate interpolation method for the given color space
@@ -234,23 +309,31 @@ fn interpolate_gradient(
     hint: f32,
     flags: u32,
 ) -> vec4<f32> {
-    // Adjacent segments share a quad. Give each distance to exactly one
-    // segment, including repeated stops and the final extended color.
-    if distance < start_distance {
+    // CPU stop grouping and GPU distance use the same finite position precision.
+    let resolved_distance = select(distance, 0.0, abs(distance) < 1.1754943508222875e-38);
+    // Adjacent segments share a quad, so their common boundary has one owner.
+    if resolved_distance < start_distance {
         if enabled(flags, FILL_START) {
             return convert_to_linear_rgba(start_color);
         }
         return vec4(0.0);
     }
 
-    if end_distance <= distance {
+    if end_distance <= resolved_distance {
         if enabled(flags, FILL_END) {
             return convert_to_linear_rgba(end_color);
         }
         return vec4(0.0);
     }
 
-    var t = (distance - start_distance) / (end_distance - start_distance);
+    var t: f32;
+    if max(abs(start_distance), abs(end_distance)) <= 7.888609052210118e-31 {
+        // Scale each endpoint before their difference can flush to zero.
+        t = (resolved_distance * 16777216.0 - start_distance * 16777216.0)
+            / (end_distance * 16777216.0 - start_distance * 16777216.0);
+    } else {
+        t = (resolved_distance - start_distance) / (end_distance - start_distance);
+    }
 
     if t < hint {
         t = 0.5 * t / hint;

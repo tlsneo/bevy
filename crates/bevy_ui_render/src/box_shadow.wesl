@@ -3,6 +3,10 @@ import bevy_render::globals::Globals;
 import package::ui::{
     select_corner_radius, sd_rounded_box, antialias
 };
+import package::corner_shape::{continuous_cut, continuous_box_distance};
+
+const CONTINUOUS: u32 = 16384u;
+const EMPTY_OUTER: u32 = 32768u;
 
 const PI: f32 = 3.14159265358979323846;
 const SAMPLES: u32 = constants::SHADOW_SAMPLES;
@@ -54,7 +58,9 @@ fn roundedBoxShadow(
     blur: f32,
     corners_x: vec4<f32>,
     corners_y: vec4<f32>,
+    flags: u32,
 ) -> f32 {
+    if (flags & EMPTY_OUTER) != 0u { return 0.0; }
     let center = (lower + upper) * 0.5;
     let half_size = (upper - lower) * 0.5;
     let p = point - center;
@@ -66,8 +72,24 @@ fn roundedBoxShadow(
     var y = start + step * 0.5;
     var value: f32 = 0.0;
     for (var i: u32 = 0; i < SAMPLES; i++) {
-        let corner = select_corner_radius(p, corners_x, corners_y);
-        value += horizontalRoundedBoxShadow(p.x, p.y - y, blur, corner, half_size) * gaussian(y, blur) * step;
+        if (flags & CONTINUOUS) != 0u {
+            let row = p.y - y;
+            let top = row + half_size.y;
+            let bottom = half_size.y - row;
+            let left = max(continuous_cut(top, vec2(corners_x.x, corners_y.x)),
+                continuous_cut(bottom, vec2(corners_x.w, corners_y.w)));
+            let right = max(continuous_cut(top, vec2(corners_x.y, corners_y.y)),
+                continuous_cut(bottom, vec2(corners_x.z, corners_y.z)));
+            let low_x = -half_size.x + left;
+            let high_x = half_size.x - right;
+            if high_x > low_x {
+                let integral = erf((p.x - vec2(low_x, high_x)) * (sqrt(0.5) / blur));
+                value += 0.5 * (integral.x - integral.y) * gaussian(y, blur) * step;
+            }
+        } else {
+            let corner = select_corner_radius(p, corners_x, corners_y);
+            value += horizontalRoundedBoxShadow(p.x, p.y - y, blur, corner, half_size) * gaussian(y, blur) * step;
+        }
         y += step;
     }
     return value;
@@ -95,8 +117,22 @@ fn horizontal_inset_hole_integral(
     half_size: vec2<f32>,
     radius_x: vec4<f32>,
     radius_y: vec4<f32>,
+    flags: u32,
 ) -> f32 {
     if abs(row_y) >= half_size.y { return 0.0; }
+    if (flags & CONTINUOUS) != 0u {
+        let top = row_y + half_size.y;
+        let bottom = half_size.y - row_y;
+        let left = max(continuous_cut(top, vec2(radius_x.x, radius_y.x)),
+            continuous_cut(bottom, vec2(radius_x.w, radius_y.w)));
+        let right = max(continuous_cut(top, vec2(radius_x.y, radius_y.y)),
+            continuous_cut(bottom, vec2(radius_x.z, radius_y.z)));
+        let low = -half_size.x + left;
+        let high = half_size.x - right;
+        if high <= low { return 0.0; }
+        return max(0.0, 0.5 * (inset_erf((point.x - low) * sqrt(0.5))
+            - inset_erf((point.x - high) * sqrt(0.5))));
+    }
     let left = select(vec2(radius_x.x, radius_y.x), vec2(radius_x.w, radius_y.w), row_y > 0.0);
     let right = select(vec2(radius_x.y, radius_y.y), vec2(radius_x.z, radius_y.z), row_y > 0.0);
     let depth = half_size.y - abs(row_y);
@@ -108,17 +144,22 @@ fn horizontal_inset_hole_integral(
 
 fn inset_rounded_coverage(
     point: vec2<f32>, size: vec2<f32>, radius_x: vec4<f32>, radius_y: vec4<f32>,
+    flags: u32,
 ) -> f32 {
+    if (flags & CONTINUOUS) != 0u {
+        return antialias(continuous_box_distance(point, size, radius_x, radius_y,
+            (flags & EMPTY_OUTER) == 0u));
+    }
     return antialias(sd_rounded_box(point, size, radius_x, radius_y));
 }
 
 fn inset_shadow_coverage(input: BoxShadowVertexOutput) -> f32 {
-    let padding_coverage = inset_rounded_coverage(input.point, input.size, input.radius_x, input.radius_y);
+    let padding_coverage = inset_rounded_coverage(input.point, input.size, input.radius_x, input.radius_y, input.flags);
     if (input.flags & 2u) != 0u { return padding_coverage; }
     if input.blur == 0.0 {
         let hole_coverage = inset_rounded_coverage(
             input.point - input.hole_center_size.xy, input.hole_center_size.zw,
-            input.hole_radius_x, input.hole_radius_y,
+            input.hole_radius_x, input.hole_radius_y, input.flags & ~EMPTY_OUTER,
         );
         // The shared signed-distance difference, including coincident AA edges.
         return max(padding_coverage - min(padding_coverage, hole_coverage), 0.0);
@@ -133,7 +174,7 @@ fn inset_shadow_coverage(input: BoxShadowVertexOutput) -> f32 {
     for (var i = 0u; i < SAMPLES; i++) {
         let z = start + (f32(i) + 0.5) * step;
         let horizontal = horizontal_inset_hole_integral(
-            q, q.y - z, h, input.hole_radius_x, input.hole_radius_y,
+            q, q.y - z, h, input.hole_radius_x, input.hole_radius_y, input.flags,
         );
         hole_coverage += horizontal * exp(-0.5 * z * z) / sqrt(2.0 * PI) * step;
     }
@@ -177,6 +218,6 @@ fn fragment(
     if (in.flags & 1u) != 0u {
         return vec4(in.color.rgb, in.color.a * inset_shadow_coverage(in));
     }
-    let g = in.color.a * roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, max(in.blur, 0.01), in.radius_x, in.radius_y);
+    let g = in.color.a * roundedBoxShadow(-0.5 * in.size, 0.5 * in.size, in.point, max(in.blur, 0.01), in.radius_x, in.radius_y, in.flags);
     return vec4(in.color.rgb, g);
 }

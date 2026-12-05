@@ -41,9 +41,11 @@ use bevy_ui::widget::{
     ImageNode, ImageNodeSize, InlineImage, NodeImageMode, Text, TextShadow, ViewportNode,
 };
 use bevy_ui::{
-    BackgroundColor, BackgroundGradient, BorderColor, BorderGradient, BorderStyle, BoxShadow,
-    CalculatedClip, ComputedNode, ComputedStackIndex, ComputedUiTargetCamera, Display, Node,
-    OuterColor, Outline, ResolvedBorderRadius, UiGlobalTransform, UiSystems, VisualBox,
+    canonical_continuous_reaches, continuous_box_has_interior, continuous_box_metrics,
+    continuous_root_reaches, inset_continuous_reaches, BackgroundColor, BackgroundGradient,
+    BorderColor, BorderGradient, BorderStyle, BoxShadow, CalculatedClip, ComputedNode,
+    ComputedStackIndex, ComputedUiTargetCamera, CornerShape, Display, Node, OuterColor, Outline,
+    ResolvedBorderRadius, UiGlobalTransform, UiSystems, VisualBox,
 };
 
 use bevy_app::prelude::*;
@@ -222,6 +224,7 @@ pub struct UiRenderPlugin;
 
 impl Plugin for UiRenderPlugin {
     fn build(&self, app: &mut App) {
+        load_shader_library!(app, "corner_shape.wesl");
         load_shader_library!(app, "ui.wesl");
 
         #[cfg(feature = "bevy_ui_debug")]
@@ -386,8 +389,33 @@ pub enum NodeType {
     Border(u32), // shader flags
 }
 
+/// The actual contour carried by an extracted UI draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExtractedCorner {
+    Round,
+    Continuous,
+    /// A private image's contour, in the original image-local coordinates.
+    ImageContinuous {
+        rect: Rect,
+    },
+    /// A visible private image has an invalid current parent relation or geometry.
+    InvalidParentImage,
+}
+
+fn extracted_node_corner(node: &ComputedNode) -> (ExtractedCorner, ResolvedBorderRadius) {
+    if node.corner_shape() == CornerShape::Continuous {
+        (
+            ExtractedCorner::Continuous,
+            continuous_root_reaches(node.size(), node.border_radius()),
+        )
+    } else {
+        (ExtractedCorner::Round, node.border_radius())
+    }
+}
+
 pub enum ExtractedUiItem {
     Node {
+        corner: ExtractedCorner,
         color: LinearRgba,
         rect: Rect,
         atlas_scaling: Option<Vec2>,
@@ -522,6 +550,17 @@ pub fn extract_uinode_changes(
     >,
     text_span_parent_query: Extract<Query<&ChildOf, Or<(With<TextSpan>, With<InlineBox>)>>>,
     text_query: Extract<Query<Entity, With<Text>>>,
+    (
+        parent_children_query,
+        parent_image_query,
+        changed_image_parent_query,
+        mut removed_image_parent_query,
+    ): (
+        Extract<Query<&Children>>,
+        Extract<Query<(&ComputedNode, Option<&ChildOf>), With<ImageNode>>>,
+        Extract<Query<Entity, (With<ImageNode>, Changed<ChildOf>)>>,
+        Extract<RemovedComponents<ChildOf>>,
+    ),
     (
         mut removed_computed_node_query,
         mut removed_computed_stack_index_query,
@@ -683,6 +722,31 @@ pub fn extract_uinode_changes(
         }
     }
 
+    // A private image consumes its parent's current contour during extraction.
+    for main_entity in &extracted_uinodes.changed {
+        if let Ok(children) = parent_children_query.get(main_entity.entity()) {
+            for child in children {
+                if let Ok((node, Some(parent))) = parent_image_query.get(*child)
+                    && node.corner_shape() == CornerShape::ParentContinuousImage
+                    && parent.parent() == main_entity.entity()
+                {
+                    extra_nodes_to_invalidate.insert((*child).into());
+                }
+            }
+        }
+    }
+    for entity in changed_image_parent_query
+        .iter()
+        .chain(removed_image_parent_query.read())
+    {
+        if parent_image_query
+            .get(entity)
+            .is_ok_and(|(node, _)| node.corner_shape() == CornerShape::ParentContinuousImage)
+        {
+            extra_nodes_to_invalidate.insert(entity.into());
+        }
+    }
+
     for main_entity in extra_nodes_to_invalidate.drain() {
         process_changed_entity(
             main_entity,
@@ -797,6 +861,7 @@ pub fn extract_uinode_background_colors(
             }
         };
 
+        let (corner, radius) = extracted_node_corner(uinode);
         if !background_color.is_fully_transparent() {
             let background_inset = match maybe_border_style {
                 Some(BorderStyle::Double) => BorderRect::ZERO,
@@ -810,6 +875,7 @@ pub fn extract_uinode_background_colors(
                     image: AssetId::default(),
                     transform: transform.into(),
                     item: ExtractedUiItem::Node {
+                        corner,
                         color: background_color.0.into(),
                         rect: Rect {
                             min: Vec2::ZERO,
@@ -819,7 +885,7 @@ pub fn extract_uinode_background_colors(
                         flip_x: false,
                         flip_y: false,
                         border: background_inset,
-                        border_radius: uinode.border_radius(),
+                        border_radius: radius,
                         node_type: NodeType::Rect,
                     },
                 },
@@ -837,6 +903,7 @@ pub fn extract_uinode_background_colors(
                     image: AssetId::default(),
                     transform: transform.into(),
                     item: ExtractedUiItem::Node {
+                        corner,
                         color: outer_color.0.into(),
                         rect: Rect {
                             min: Vec2::ZERO,
@@ -846,7 +913,7 @@ pub fn extract_uinode_background_colors(
                         flip_x: false,
                         flip_y: false,
                         border: BorderRect::ZERO,
-                        border_radius: uinode.border_radius(),
+                        border_radius: radius,
                         node_type: NodeType::Inverted,
                     },
                 },
@@ -919,6 +986,7 @@ pub fn extract_inline_images(
                         transform: Affine2::from(*transform)
                             * Affine2::from_translation(uinode.content_box().min + rect.center()),
                         item: ExtractedUiItem::Node {
+                            corner: ExtractedCorner::Round,
                             color: image.color.into(),
                             rect: Rect {
                                 min: Vec2::ZERO,
@@ -952,8 +1020,10 @@ pub fn extract_uinode_images(
             &ComputedUiTargetCamera,
             &ImageNode,
             &ImageNodeSize,
+            Option<&ChildOf>,
         )>,
     >,
+    parent_query: Extract<Query<(&ComputedNode, &UiGlobalTransform, &ComputedUiTargetCamera)>>,
     camera_map: Extract<UiCameraMap>,
 ) {
     let extracted_uinodes = extracted_uinodes.into_inner();
@@ -969,6 +1039,7 @@ pub fn extract_uinode_images(
         camera,
         image,
         image_size,
+        parent,
     ) in extracted_uinodes
         .changed
         .iter()
@@ -1021,7 +1092,7 @@ pub fn extract_uinode_images(
         inset.max_inset += image_inset;
 
         let radius = uinode.border_radius();
-        let clamped_radius = shrink_border_radius(radius, inset, size);
+        let mut clamped_radius = shrink_border_radius(radius, inset, size);
         let atlas_rect = image
             .texture_atlas
             .as_ref()
@@ -1051,6 +1122,99 @@ pub fn extract_uinode_images(
             None
         };
 
+        let image_transform =
+            Affine2::from(*transform) * Affine2::from_translation(visual_box.center());
+        let draw_size = rect.size();
+        let mut corner = ExtractedCorner::Round;
+        let mut actual_clip = clip.cloned();
+        if uinode.corner_shape() == CornerShape::Continuous {
+            let (center, size) =
+                continuous_box_metrics(Rect::from_center_size(visual_box.center(), draw_size));
+            clamped_radius = inset_continuous_reaches(
+                uinode.size(),
+                continuous_root_reaches(uinode.size(), radius),
+                center,
+                size,
+            );
+            corner = ExtractedCorner::Continuous;
+        } else if uinode.corner_shape() == CornerShape::ParentContinuousImage {
+            let relation = parent
+                .ok_or("private image has no direct parent")
+                .and_then(|parent| {
+                    parent_query
+                        .get(parent.parent())
+                        .map_err(|_| "private image parent has no actual geometry")
+                })
+                .and_then(|(parent_node, parent_transform, parent_camera)| {
+                    if parent_camera.get() != camera.get() {
+                        return Err("private image parent camera differs");
+                    }
+                    if !image_transform.is_finite()
+                        || !parent_transform.affine().is_finite()
+                        || image_transform.matrix2 != parent_transform.matrix2
+                    {
+                        return Err("private image parent transform differs or is not finite");
+                    }
+                    Ok((parent_node, parent_transform))
+                });
+            let result = relation.and_then(|(parent_node, parent_transform)| {
+                match parent_node.corner_shape() {
+                    CornerShape::Round => Ok(None),
+                    CornerShape::Continuous => resolve_parent_image_contour(
+                        parent_node,
+                        parent_transform,
+                        image_transform,
+                        draw_size,
+                    )
+                    .map(Some),
+                    CornerShape::ParentContinuousImage => {
+                        Err("private image parent is another private leaf")
+                    }
+                }
+            });
+            match result {
+                Ok(None) => {}
+                Ok(Some(None)) => {
+                    corner = ExtractedCorner::ImageContinuous {
+                        rect: Rect::default(),
+                    };
+                    clamped_radius = ResolvedBorderRadius::ZERO;
+                    actual_clip = Some(CalculatedClip::FullyClipped);
+                }
+                Ok(Some(Some((contour, reaches)))) => {
+                    corner = ExtractedCorner::ImageContinuous { rect: contour };
+                    clamped_radius = reaches;
+                    if contour != Rect::from_center_size(Vec2::ZERO, draw_size) {
+                        let clip_transform = UiGlobalTransform::from(image_transform);
+                        if clip_transform
+                            .try_inverse()
+                            .is_some_and(|inverse| inverse.is_finite())
+                        {
+                            actual_clip = Some(
+                                actual_clip
+                                    .unwrap_or_default()
+                                    .with_rect(contour, &clip_transform),
+                            );
+                        } else {
+                            corner = ExtractedCorner::InvalidParentImage;
+                            tracing::warn!(
+                                ?entity,
+                                "private image clip inverse is not representable"
+                            );
+                        }
+                    }
+                }
+                Err(reason) => {
+                    corner = ExtractedCorner::InvalidParentImage;
+                    tracing::warn!(
+                        ?entity,
+                        reason,
+                        "private image contour is not representable"
+                    );
+                }
+            }
+        }
+
         extracted_uinodes
             .uinodes
             .entry(entity.into())
@@ -1060,11 +1224,11 @@ pub fn extract_uinode_images(
                 commands.spawn_empty().id(),
                 ExtractedUiNode {
                     z_order: stack_index as f32 + stack_z_offsets::IMAGE,
-                    clip: clip.cloned(),
+                    clip: actual_clip,
                     image: image.image.id(),
-                    transform: Affine2::from(*transform)
-                        * Affine2::from_translation(visual_box.center()),
+                    transform: image_transform,
                     item: ExtractedUiItem::Node {
+                        corner,
                         color: image.color.into(),
                         rect,
                         atlas_scaling,
@@ -1077,6 +1241,93 @@ pub fn extract_uinode_images(
                 },
             );
     }
+}
+
+/// Resolve a private image's contour from this frame's actual parent and draw box.
+fn resolve_parent_image_contour(
+    parent: &ComputedNode,
+    parent_transform: &UiGlobalTransform,
+    image_transform: Affine2,
+    image_size: Vec2,
+) -> Result<Option<(Rect, ResolvedBorderRadius)>, &'static str> {
+    let parent_affine = parent_transform.affine();
+    let border = parent.border_box();
+    let content = parent.content_box();
+    let radii = parent.border_radius();
+    if !parent_affine.is_finite()
+        || !image_transform.is_finite()
+        || image_transform.matrix2 != parent_affine.matrix2
+        || !image_size.is_finite()
+        || image_size.cmple(Vec2::ZERO).any()
+        || !border.min.is_finite()
+        || !border.max.is_finite()
+        || !content.min.is_finite()
+        || !content.max.is_finite()
+        || [
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_right,
+            radii.bottom_left,
+        ]
+        .iter()
+        .any(|radius| !radius.is_finite() || radius.cmplt(Vec2::ZERO).any())
+    {
+        return Err("private image actual geometry is invalid");
+    }
+    let x = parent_affine.matrix2.x_axis.as_dvec2();
+    let y = parent_affine.matrix2.y_axis.as_dvec2();
+    let determinant = x.x * y.y - y.x * x.y;
+    if determinant == 0.0 {
+        return Ok(None);
+    }
+    if !parent_transform
+        .try_inverse()
+        .is_some_and(|inverse| inverse.is_finite())
+    {
+        return Err("private image parent inverse is not representable");
+    }
+    let delta = image_transform.translation.as_dvec2() - parent_affine.translation.as_dvec2();
+    let center = bevy_math::DVec2::new(
+        (y.y * delta.x - y.x * delta.y) / determinant,
+        (x.x * delta.y - x.y * delta.x) / determinant,
+    );
+    let half = image_size.as_dvec2() * 0.5;
+    let low = (center - half)
+        .max(content.min.as_dvec2())
+        .max(border.min.as_dvec2());
+    let high = (center + half)
+        .min(content.max.as_dvec2())
+        .min(border.max.as_dvec2());
+    if !center.is_finite() || !low.is_finite() || !high.is_finite() {
+        return Err("private image actual intersection is not finite");
+    }
+    if high.cmple(low).any() {
+        return Ok(None);
+    }
+    let rect = Rect {
+        min: (low - center).as_vec2(),
+        max: (high - center).as_vec2(),
+    };
+    let (local_center, size) = continuous_box_metrics(rect);
+    if !rect.min.is_finite()
+        || !rect.max.is_finite()
+        || !local_center.is_finite()
+        || !size.is_finite()
+        || size.cmple(Vec2::ZERO).any()
+    {
+        return Err("private image positive intersection is not representable");
+    }
+    let inner_center = (center + local_center.as_dvec2()).as_vec2();
+    if !inner_center.is_finite() {
+        return Err("private image contour center is not representable");
+    }
+    let reaches = inset_continuous_reaches(
+        parent.size(),
+        continuous_root_reaches(parent.size(), radii),
+        inner_center,
+        size,
+    );
+    Ok(Some((rect, reaches)))
 }
 
 /// Specifies the bevel style for a border ring.
@@ -1179,7 +1430,7 @@ pub fn extract_uinode_borders(
             };
             let base_transform: Affine2 = transform.into();
             let full_size = computed_node.size();
-            let full_radius = computed_node.border_radius();
+            let (corner, full_radius) = extracted_node_corner(computed_node);
             let full_border = computed_node.border();
 
             let mut push_ring = |ring| {
@@ -1219,6 +1470,7 @@ pub fn extract_uinode_borders(
                     };
 
                     push_ring(BorderRing {
+                        corner,
                         transform: base_transform,
                         size: full_size,
                         radius: full_radius,
@@ -1226,13 +1478,31 @@ pub fn extract_uinode_borders(
                         colors: outer_colors,
                     });
 
-                    let inner_size = full_size - inner_inset.min_inset - inner_inset.max_inset;
+                    let (center_offset, inner_size) = if corner == ExtractedCorner::Continuous {
+                        continuous_box_metrics(Rect {
+                            min: -0.5 * full_size + inner_inset.min_inset,
+                            max: 0.5 * full_size - inner_inset.max_inset,
+                        })
+                    } else {
+                        (
+                            0.5 * (inner_inset.min_inset - inner_inset.max_inset),
+                            full_size - inner_inset.min_inset - inner_inset.max_inset,
+                        )
+                    };
                     if inner_size.cmpgt(Vec2::ZERO).all() {
-                        let inner_radius =
-                            shrink_border_radius(full_radius, inner_inset, inner_size);
-                        let center_offset = 0.5 * (inner_inset.min_inset - inner_inset.max_inset);
+                        let inner_radius = if corner == ExtractedCorner::Continuous {
+                            inset_continuous_reaches(
+                                full_size,
+                                full_radius,
+                                center_offset,
+                                inner_size,
+                            )
+                        } else {
+                            shrink_border_radius(full_radius, inner_inset, inner_size)
+                        };
 
                         push_ring(BorderRing {
+                            corner,
                             transform: base_transform * Affine2::from_translation(center_offset),
                             size: inner_size,
                             radius: inner_radius,
@@ -1242,6 +1512,7 @@ pub fn extract_uinode_borders(
                     }
                 }
                 _ => push_ring(BorderRing {
+                    corner,
                     transform: base_transform,
                     size: full_size,
                     radius: full_radius,
@@ -1258,6 +1529,28 @@ pub fn extract_uinode_borders(
         if let Some(outline) = maybe_outline.filter(|outline| !outline.color.is_fully_transparent())
         {
             let outline_size = computed_node.outlined_node_size();
+            let (corner, radius) = extracted_node_corner(computed_node);
+            let outline_radius = if corner == ExtractedCorner::Continuous {
+                let distance = computed_node.outline_offset() + computed_node.outline_width();
+                let expand = |reach: Vec2| {
+                    if reach.cmple(Vec2::ZERO).any() {
+                        Vec2::ZERO
+                    } else {
+                        (reach + Vec2::splat(distance)).max(Vec2::ZERO)
+                    }
+                };
+                canonical_continuous_reaches(
+                    outline_size,
+                    ResolvedBorderRadius {
+                        top_left: expand(radius.top_left),
+                        top_right: expand(radius.top_right),
+                        bottom_right: expand(radius.bottom_right),
+                        bottom_left: expand(radius.bottom_left),
+                    },
+                )
+            } else {
+                computed_node.outline_radius()
+            };
             extracted_uinodes
                 .uinodes
                 .entry(entity.into())
@@ -1271,6 +1564,7 @@ pub fn extract_uinode_borders(
                         clip: maybe_clip.cloned(),
                         transform: transform.into(),
                         item: ExtractedUiItem::Node {
+                            corner,
                             color: outline.color.into(),
                             rect: Rect {
                                 max: outline_size,
@@ -1280,7 +1574,7 @@ pub fn extract_uinode_borders(
                             flip_x: false,
                             flip_y: false,
                             border: BorderRect::all(computed_node.outline_width()),
-                            border_radius: computed_node.outline_radius(),
+                            border_radius: outline_radius,
                             node_type: NodeType::Border(shader_flags::BORDER_ALL),
                         },
                     },
@@ -1316,6 +1610,7 @@ pub struct BorderNodeContext {
 
 /// Geometric information and color for a single border ring.
 pub struct BorderRing {
+    corner: ExtractedCorner,
     transform: Affine2,
     size: Vec2,
     radius: ResolvedBorderRadius,
@@ -1364,6 +1659,7 @@ pub fn push_border_ring(
             clip: node.clip.clone(),
             transform: ring.transform,
             item: ExtractedUiItem::Node {
+                corner: ring.corner,
                 color,
                 rect: Rect {
                     max: ring.size,
@@ -1628,6 +1924,7 @@ pub fn extract_viewport_nodes(
             continue;
         };
 
+        let (corner, radius) = extracted_node_corner(uinode);
         extracted_uinodes
             .uinodes
             .entry(entity.into())
@@ -1641,6 +1938,7 @@ pub fn extract_viewport_nodes(
                     image: image.id(),
                     transform: transform.into(),
                     item: ExtractedUiItem::Node {
+                        corner,
                         color: LinearRgba::WHITE,
                         rect: Rect {
                             min: Vec2::ZERO,
@@ -1650,7 +1948,7 @@ pub fn extract_viewport_nodes(
                         flip_x: false,
                         flip_y: false,
                         border: uinode.border(),
-                        border_radius: uinode.border_radius(),
+                        border_radius: radius,
                         node_type: NodeType::Rect,
                     },
                 },
@@ -1935,6 +2233,7 @@ pub fn extract_text_shadows(
                             transform: node_transform
                                 * Affine2::from_translation(run.strikethrough_position()),
                             item: ExtractedUiItem::Node {
+                                corner: ExtractedCorner::Round,
                                 color: shadow.color.into(),
                                 rect: Rect {
                                     min: Vec2::ZERO,
@@ -1966,6 +2265,7 @@ pub fn extract_text_shadows(
                             transform: node_transform
                                 * Affine2::from_translation(run.underline_position()),
                             item: ExtractedUiItem::Node {
+                                corner: ExtractedCorner::Round,
                                 color: shadow.color.into(),
                                 rect: Rect {
                                     min: Vec2::ZERO,
@@ -2083,6 +2383,7 @@ pub fn extract_text_decorations(
                             image: AssetId::default(),
                             transform: transform * Affine2::from_translation(run.bounds.center()),
                             item: ExtractedUiItem::Node {
+                                corner: ExtractedCorner::Round,
                                 color: text_background_color.0.to_linear(),
                                 rect: Rect {
                                     min: Vec2::ZERO,
@@ -2119,6 +2420,7 @@ pub fn extract_text_decorations(
                             transform: transform
                                 * Affine2::from_translation(run.strikethrough_position()),
                             item: ExtractedUiItem::Node {
+                                corner: ExtractedCorner::Round,
                                 color,
                                 rect: Rect {
                                     min: Vec2::ZERO,
@@ -2155,6 +2457,7 @@ pub fn extract_text_decorations(
                             transform: transform
                                 * Affine2::from_translation(run.underline_position()),
                             item: ExtractedUiItem::Node {
+                                corner: ExtractedCorner::Round,
                                 color,
                                 rect: Rect {
                                     min: Vec2::ZERO,
@@ -2243,6 +2546,9 @@ pub mod shader_flags {
     pub const BORDER_BOTTOM: u32 = 2048;
     pub const BORDER_ALL: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
     pub const INVERT: u32 = 4096;
+    pub const CONTINUOUS: u32 = 16384;
+    pub const EMPTY_OUTER: u32 = 32768;
+    pub const EMPTY_INNER: u32 = 65536;
 }
 
 pub fn queue_uinodes(
@@ -2314,6 +2620,34 @@ pub struct ImageNodeBindGroups {
     pub values: HashMap<AssetId<Image>, BindGroup>,
 }
 
+// Classify the final encoded contours once, before expanding their vertices or stops.
+fn continuous_node_payload(
+    size: Vec2,
+    radius: ResolvedBorderRadius,
+    border: BorderRect,
+) -> (u32, [f32; 4]) {
+    let (inner_center, inner_size) = continuous_box_metrics(Rect {
+        min: -0.5 * size + border.min_inset,
+        max: 0.5 * size - border.max_inset,
+    });
+    let mut flags = shader_flags::CONTINUOUS;
+    if !continuous_box_has_interior(size, radius) {
+        flags |= shader_flags::EMPTY_OUTER;
+    }
+    let inner_has_interior = inner_size.cmpgt(Vec2::ZERO).all()
+        && continuous_box_has_interior(
+            inner_size,
+            inset_continuous_reaches(size, radius, inner_center, inner_size),
+        );
+    if !inner_has_interior {
+        flags |= shader_flags::EMPTY_INNER;
+    }
+    (
+        flags,
+        [inner_center.x, inner_center.y, inner_size.x, inner_size.y],
+    )
+}
+
 pub fn prepare_uinodes(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
@@ -2375,6 +2709,16 @@ pub fn prepare_uinodes(
                 // Initialize the batch range to be zero-length initially.
                 // We'll extend it as we accumulate items into this batch.
                 item.batch_range = (item_index as u32)..(item_index as u32);
+                if matches!(
+                    extracted_uinode.item,
+                    ExtractedUiItem::Node {
+                        corner: ExtractedCorner::InvalidParentImage,
+                        ..
+                    }
+                ) {
+                    batch_image_handle = None;
+                    continue;
+                }
 
                 let mut existing_batch = batches.last_mut();
 
@@ -2442,6 +2786,7 @@ pub fn prepare_uinodes(
                 }
                 match &extracted_uinode.item {
                     ExtractedUiItem::Node {
+                        corner,
                         atlas_scaling,
                         flip_x,
                         flip_y,
@@ -2502,6 +2847,28 @@ pub fn prepare_uinodes(
                             _ => {}
                         }
 
+                        let (contour_center, contour_size) = match *corner {
+                            ExtractedCorner::ImageContinuous { rect } => {
+                                continuous_box_metrics(rect)
+                            }
+                            _ => (Vec2::ZERO, rect_size),
+                        };
+                        let border_payload = if matches!(
+                            *corner,
+                            ExtractedCorner::Continuous | ExtractedCorner::ImageContinuous { .. }
+                        ) {
+                            let (contour_flags, payload) =
+                                continuous_node_payload(contour_size, *border_radius, *border);
+                            flags |= contour_flags;
+                            payload
+                        } else {
+                            [
+                                border.min_inset.x,
+                                border.min_inset.y,
+                                border.max_inset.x,
+                                border.max_inset.y,
+                            ]
+                        };
                         let vertices = clip_polygon(
                             extracted_uinode.clip.as_ref(),
                             &[
@@ -2523,14 +2890,9 @@ pub fn prepare_uinodes(
                                 color,
                                 flags,
                                 radius: (*border_radius).into(),
-                                border: [
-                                    border.min_inset.x,
-                                    border.min_inset.y,
-                                    border.max_inset.x,
-                                    border.max_inset.y,
-                                ],
-                                size: rect_size.into(),
-                                point: point.into(),
+                                border: border_payload,
+                                size: contour_size.into(),
+                                point: (point - contour_center).into(),
                             });
                         }
 
@@ -2639,3 +3001,6 @@ pub fn clear_batches(mut commands: Commands, batches_query: Query<Entity, With<U
         commands.entity(entity).remove::<UiBatch>();
     }
 }
+
+#[cfg(test)]
+mod continuous_corner_tests;

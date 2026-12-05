@@ -239,6 +239,7 @@ pub fn extract_debug_overlay(
                         image: AssetId::default(),
                         transform: transform * Affine2::from_translation(rect.center()),
                         item: ExtractedUiItem::Node {
+                            corner: crate::ExtractedCorner::Round,
                             color,
                             rect: Rect {
                                 min: Vec2::ZERO,

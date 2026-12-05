@@ -1,7 +1,7 @@
 use crate::{
     layout::{layout_tree::ComputedLayout, TaffyStyle, UiTreeDirty},
     ui_transform::{UiGlobalTransform, UiTransform},
-    CalcContext, CalcId, ComputedStackIndex, ContentSize, CornerRadius, UiRect, Val, ValContext,
+    CalcContext, CalcId, ComputedStackIndex, ContentSize, CornerRadius, CornerShape, UiRect, Val, ValContext,
 };
 use bevy_camera::{visibility::Visibility, Camera, RenderTarget};
 use bevy_color::{Alpha, Color};
@@ -53,6 +53,8 @@ pub struct ComputedNode {
     pub border: BorderRect,
     /// Resolved border radius values in physical pixels.
     pub border_radius: ResolvedBorderRadius,
+    /// Resolved contour mode, copied with the border radius during layout.
+    pub corner_shape: CornerShape,
     /// Resolved padding values in physical pixels.
     pub padding: BorderRect,
     /// Inverse scale factor for this Node.
@@ -167,6 +169,12 @@ impl ComputedNode {
         self.border_radius
     }
 
+    /// Returns the corner contour selected by the node's current layout.
+    #[inline]
+    pub const fn corner_shape(&self) -> CornerShape {
+        self.corner_shape
+    }
+
     /// Returns the inner border radius for each of the node's corners in physical pixels.
     pub fn inner_radius(&self) -> ResolvedBorderRadius {
         fn clamp_corner(r: Vec2, size: Vec2, offset: Vec2) -> Vec2 {
@@ -215,6 +223,13 @@ impl ComputedNode {
         else {
             return false;
         };
+        if self.corner_shape == CornerShape::Continuous {
+            return crate::corner_shape::continuous_contains(
+                self.size,
+                crate::continuous_root_reaches(self.size, self.border_radius),
+                local_point,
+            );
+        }
         let [top, bottom] = if local_point.x < 0. {
             [self.border_radius.top_left, self.border_radius.bottom_left]
         } else {
@@ -382,6 +397,7 @@ impl ComputedNode {
         outline_offset: 0.,
         unrounded_size: Vec2::ZERO,
         border_radius: ResolvedBorderRadius::ZERO,
+        corner_shape: CornerShape::Round,
         border: BorderRect::ZERO,
         padding: BorderRect::ZERO,
         inverse_scale_factor: 1.,
@@ -727,6 +743,9 @@ pub struct Node {
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/border-radius>
     pub border_radius: BorderRadius,
 
+    /// The contour used for this node's corners. Defaults to elliptical rounded corners.
+    pub corner_shape: CornerShape,
+
     /// Whether a Flexbox container should be a row or a column. This property has no effect on Grid nodes.
     ///
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/flex-direction>
@@ -830,6 +849,7 @@ impl Node {
         padding: UiRect::DEFAULT,
         border: UiRect::DEFAULT,
         border_radius: BorderRadius::DEFAULT,
+        corner_shape: CornerShape::Round,
         flex_grow: 0.0,
         flex_shrink: 1.0,
         flex_basis: Val::Auto,
@@ -3260,6 +3280,32 @@ impl BorderRadius {
             bottom_left: self.bottom_left.resolve(context, node_size),
             bottom_right: self.bottom_right.resolve(context, node_size),
         }
+    }
+
+    /// Resolves the original radii and fits continuous root corners to their physical extent.
+    pub fn resolve_for_shape(
+        &self,
+        shape: CornerShape,
+        context: &ValContext,
+        node_size: Vec2,
+    ) -> ResolvedBorderRadius {
+        let mut radii = self.resolve(context, node_size);
+        if shape == CornerShape::Continuous {
+            let limit = node_size.min_element().max(0.)
+                / (2. * crate::corner_shape::CONTINUOUS_EXTENT);
+            for corner in [
+                &mut radii.top_left,
+                &mut radii.top_right,
+                &mut radii.bottom_right,
+                &mut radii.bottom_left,
+            ] {
+                *corner = corner.min(Vec2::splat(limit));
+                if corner.x <= 0. || corner.y <= 0. {
+                    *corner = Vec2::ZERO;
+                }
+            }
+        }
+        radii
     }
 }
 

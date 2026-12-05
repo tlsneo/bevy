@@ -177,6 +177,7 @@ pub fn extract_text_cursor(
                             image: AssetId::default(),
                             transform: transform * Affine2::from_translation(selection.center()),
                             item: ExtractedUiItem::Node {
+                                corner: crate::ExtractedCorner::Round,
                                 color: selection_color,
                                 rect: Rect {
                                     min: Vec2::ZERO,
@@ -212,6 +213,7 @@ pub fn extract_text_cursor(
                         image: AssetId::default(),
                         transform: transform * Affine2::from_translation(cursor_rect.center()),
                         item: ExtractedUiItem::Node {
+                            corner: crate::ExtractedCorner::Round,
                             color: cursor_style.color.to_linear(),
                             rect: Rect {
                                 min: Vec2::ZERO,
@@ -307,6 +309,7 @@ pub fn extract_preedit_underlines(
                         image: AssetId::default(),
                         transform: transform * Affine2::from_translation(rect.center()),
                         item: ExtractedUiItem::Node {
+                            corner: crate::ExtractedCorner::Round,
                             color,
                             rect: Rect {
                                 min: Vec2::ZERO,

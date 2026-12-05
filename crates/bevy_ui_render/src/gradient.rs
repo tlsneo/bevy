@@ -389,6 +389,7 @@ fn conic_start_direction(start: f32) -> [f32; 2] {
 }
 
 pub struct ExtractedGradient {
+    pub corner: ExtractedCorner,
     pub stack_index: u32,
     pub transform: Affine2,
     pub rect: Rect,
@@ -804,6 +805,7 @@ pub fn extract_gradients(
             *camera_entity = extracted_camera_entity;
         }
 
+        let (corner, radius) = extracted_node_corner(uinode);
         let context = ValContext::new(
             target.scale_factor(),
             target.physical_size().as_vec2(),
@@ -844,6 +846,7 @@ pub fn extract_gradients(
                         .insert(
                             commands.spawn_empty().id(),
                             ExtractedGradient {
+                                corner,
                                 stack_index,
                                 transform: transform.into(),
                                 stops: extracted_stops,
@@ -853,7 +856,7 @@ pub fn extract_gradients(
                                 },
                                 clip: clip.cloned(),
                                 node_type,
-                                border_radius: uinode.border_radius,
+                                border_radius: radius,
                                 border: uinode.border,
                                 resolved_gradient: ResolvedGradient::Linear { angle: 0.0 },
                                 color_space: gradient.get_color_space(),
@@ -880,6 +883,7 @@ pub fn extract_gradients(
                             .insert(
                                 commands.spawn_empty().id(),
                                 ExtractedGradient {
+                                    corner,
                                     stack_index,
                                     transform: transform.into(),
                                     stops: extracted_stops,
@@ -889,7 +893,7 @@ pub fn extract_gradients(
                                     },
                                     clip: clip.cloned(),
                                     node_type,
-                                    border_radius: uinode.border_radius,
+                                    border_radius: radius,
                                     border: uinode.border,
                                     resolved_gradient: ResolvedGradient::Linear { angle: *angle },
                                     color_space: *color_space,
@@ -947,6 +951,7 @@ pub fn extract_gradients(
                             .insert(
                                 commands.spawn_empty().id(),
                                 ExtractedGradient {
+                                    corner,
                                     stack_index,
                                     transform: transform.into(),
                                     stops: computed_stops,
@@ -956,7 +961,7 @@ pub fn extract_gradients(
                                     },
                                     clip: clip.cloned(),
                                     node_type,
-                                    border_radius: uinode.border_radius,
+                                    border_radius: radius,
                                     border: uinode.border,
                                     resolved_gradient,
                                     color_space: *color_space,
@@ -1002,6 +1007,7 @@ pub fn extract_gradients(
                             .insert(
                                 commands.spawn_empty().id(),
                                 ExtractedGradient {
+                                    corner,
                                     stack_index,
                                     transform: transform.into(),
                                     stops: extracted_color_stops,
@@ -1011,7 +1017,7 @@ pub fn extract_gradients(
                                     },
                                     clip: clip.cloned(),
                                     node_type,
-                                    border_radius: uinode.border_radius,
+                                    border_radius: radius,
                                     border: uinode.border,
                                     resolved_gradient: ResolvedGradient::Conic {
                                         start: *start,
@@ -1346,6 +1352,19 @@ pub fn prepare_gradient(
             } else {
                 0
             };
+            let border_payload = if gradient.corner == ExtractedCorner::Continuous {
+                let (contour_flags, payload) =
+                    continuous_node_payload(rect_size, gradient.border_radius, gradient.border);
+                flags |= contour_flags;
+                payload
+            } else {
+                [
+                    gradient.border.min_inset.x,
+                    gradient.border.min_inset.y,
+                    gradient.border.max_inset.x,
+                    gradient.border.max_inset.y,
+                ]
+            };
             let (g_start, g_dir, g_flags) = match gradient.resolved_gradient {
                 ResolvedGradient::Linear { angle } => {
                     let (origin, direction) = linear_gradient_origin(angle, rect_size);
@@ -1384,12 +1403,7 @@ pub fn prepare_gradient(
                         uv: uv.into(),
                         flags: stop_flags,
                         radius: gradient.border_radius.into(),
-                        border: [
-                            gradient.border.min_inset.x,
-                            gradient.border.min_inset.y,
-                            gradient.border.max_inset.x,
-                            gradient.border.max_inset.y,
-                        ],
+                        border: border_payload,
                         size: rect_size.xy().into(),
                         g_start,
                         g_dir,

@@ -1,4 +1,7 @@
 import bevy_render::view::View;
+import package::corner_shape::{
+    continuous_box_distance, continuous_insets, inset_continuous_reaches
+};
 
 const TEXTURED = 1u;
 const RIGHT_VERTEX = 2u;
@@ -10,6 +13,9 @@ const BORDER_RIGHT: u32 = 1024u;
 const BORDER_BOTTOM: u32 = 2048u;
 const BORDER_ANY: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
 const INVERT: u32 = 4096u;
+const CONTINUOUS: u32 = 16384u;
+const EMPTY_OUTER: u32 = 32768u;
+const EMPTY_INNER: u32 = 65536u;
 
 fn enabled(flags: u32, mask: u32) -> bool {
     return (flags & mask) != 0u;
@@ -125,8 +131,18 @@ fn sd_inset_rounded_box(
     size: vec2<f32>,
     radius_x: vec4<f32>,
     radius_y: vec4<f32>,
-    inset: vec4<f32>,
+    border_payload: vec4<f32>,
+    flags: u32,
 ) -> f32 {
+    if enabled(flags, CONTINUOUS) {
+        let inner_center = border_payload.xy;
+        let inner_size = border_payload.zw;
+        if any(inner_size <= vec2(0.0)) { return 0.5; }
+        let reaches = inset_continuous_reaches(size, radius_x, radius_y, inner_center, inner_size);
+        return continuous_box_distance(point - inner_center, inner_size, reaches[0], reaches[1],
+            !enabled(flags, EMPTY_INNER));
+    }
+    let inset = border_payload;
     let inner_size = size - inset.xy - inset.zw;
     let inner_center = inset.xy + 0.5 * inner_size - 0.5 * size;
     let inner_point = point - inner_center;
@@ -203,12 +219,20 @@ fn draw_uinode_border(
     // * Positive values indicate the point is outside the shape.
 
     // Signed distance from the exterior boundary.
-    let external_distance = sd_rounded_box(point, size, radius_x, radius_y);
+    var external_distance: f32;
+    var side_widths = border;
+    if enabled(flags, CONTINUOUS) {
+        external_distance = continuous_box_distance(point, size, radius_x, radius_y,
+            !enabled(flags, EMPTY_OUTER));
+        side_widths = continuous_insets(size, border.xy, border.zw);
+    } else {
+        external_distance = sd_rounded_box(point, size, radius_x, radius_y);
+    }
 
     // Signed distance from the border's internal edge (the signed distance is negative if the point
     // is inside the rect but not on the border).
     // If the border size is set to zero, this is the same as the external distance.
-    let internal_distance = sd_inset_rounded_box(point, size, radius_x, radius_y, border);
+    let internal_distance = sd_inset_rounded_box(point, size, radius_x, radius_y, border, flags);
 
     // Signed distance from the border (the intersection of the rect with its border).
     // Points inside the border have negative signed distance. Any point outside the border, whether
@@ -216,7 +240,7 @@ fn draw_uinode_border(
     let border_distance = max(external_distance, -internal_distance);
 
     // check if this node should apply color for the nearest border
-    let nearest_border = select(0.0, 1.0, nearest_border_active(point, size, border, flags));
+    let nearest_border = select(0.0, 1.0, nearest_border_active(point, size, side_widths, flags));
 
     @if(ANTI_ALIAS)
     // At external edges with no border, `border_distance` is equal to zero.
@@ -241,7 +265,7 @@ fn draw_uinode_background(
     flags: u32,
 ) -> vec4<f32> {
     // When drawing the background only draw the internal area and not the border.
-    let internal_distance = sd_inset_rounded_box(point, size, radius_x, radius_y, border) * select(1., -1, enabled(flags, INVERT));
+    let internal_distance = sd_inset_rounded_box(point, size, radius_x, radius_y, border, flags) * select(1., -1, enabled(flags, INVERT));
 
     @if(ANTI_ALIAS)
     let t = antialias(internal_distance);

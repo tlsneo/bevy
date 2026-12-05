@@ -1,4 +1,9 @@
 use super::*;
+
+#[path = "continuous.rs"]
+mod continuous;
+#[path = "continuous_image.rs"]
+mod continuous_image;
 use bevy_app::TaskPoolPlugin;
 use bevy_asset::AssetPlugin;
 use bevy_image::ImagePlugin;
@@ -326,8 +331,14 @@ fn numeric_cases() -> (Vec<NumericCase>, Vec<(Range<usize>, [f32; 4])>) {
     (cases, coverage_groups)
 }
 
-fn shader_assets() -> (Assets<Shader>, Handle<Shader>, Handle<Shader>) {
+fn shader_assets() -> (
+    Assets<Shader>,
+    Handle<Shader>,
+    Handle<Shader>,
+    Handle<Shader>,
+) {
     let mut shaders = Assets::default();
+    let mut ui = None;
     for (path, source) in [
         (
             "embedded://bevy_render/view.wesl",
@@ -342,11 +353,18 @@ fn shader_assets() -> (Assets<Shader>, Handle<Shader>, Handle<Shader>) {
             include_str!("../../../../bevy_render/src/color_operations.wesl"),
         ),
         (
+            "embedded://bevy_ui_render/corner_shape.wesl",
+            include_str!("../../corner_shape.wesl"),
+        ),
+        (
             "embedded://bevy_ui_render/ui.wesl",
             include_str!("../../ui.wesl"),
         ),
     ] {
-        shaders.add(Shader::from_wesl(source, path));
+        let handle = shaders.add(Shader::from_wesl(source, path));
+        if path == "embedded://bevy_ui_render/ui.wesl" {
+            ui = Some(handle);
+        }
     }
     let gradient = shaders.add(Shader::from_wesl(
         include_str!("../../gradient.wesl"),
@@ -356,7 +374,7 @@ fn shader_assets() -> (Assets<Shader>, Handle<Shader>, Handle<Shader>) {
         include_str!("numeric.wesl"),
         "embedded://bevy_ui_render/gradient/tests/numeric.wesl",
     ));
-    (shaders, gradient, numeric)
+    (shaders, gradient, numeric, ui.unwrap())
 }
 
 fn read_numeric_results(
@@ -395,7 +413,7 @@ fn read_numeric_results(
         label: Some("actual gradient WESL numeric fixture".into()),
         layout: vec![layout.clone()],
         shader,
-        shader_defs: vec!["IN_LINEAR_RGB".into()],
+        shader_defs: vec!["IN_LINEAR_RGB".into(), "ANTI_ALIAS".into()],
         entry_point: Some("main".into()),
         zero_initialize_workgroup_memory: true,
         ..Default::default()
@@ -506,13 +524,14 @@ fn native_gradient_numeric_boundaries() {
         .world_mut()
         .remove_resource::<PipelineCache>()
         .unwrap();
-    let (shaders, gradient_shader, numeric_shader) = shader_assets();
+    let (shaders, gradient_shader, numeric_shader, ui_shader) = shader_assets();
     for (id, shader) in shaders.iter() {
         cache.set_shader(id, shader.clone());
     }
     let (cases, coverage_groups) = numeric_cases();
     let inputs: Vec<_> = cases.iter().map(|case| case.input).collect();
-    let results = read_numeric_results(&device, &queue, &mut cache, numeric_shader, &inputs);
+    let results =
+        read_numeric_results(&device, &queue, &mut cache, numeric_shader.clone(), &inputs);
     assert_eq!(results.len(), cases.len());
     for (case, result) in cases.iter().zip(&results) {
         println!(
@@ -524,7 +543,8 @@ fn native_gradient_numeric_boundaries() {
             result.color
         );
     }
-    assert_invalid_radial_is_not_prepared(device, queue, cache, gradient_shader);
+    continuous::assert_continuous_numeric(&device, &queue, &mut cache, numeric_shader);
+    assert_invalid_radial_is_not_prepared(device, queue, cache, gradient_shader, ui_shader);
     for (case, result) in cases.iter().zip(&results) {
         let actual = f64::from(result.distance[0]);
         let expected = case.expected_distance;
@@ -585,6 +605,7 @@ fn assert_invalid_radial_is_not_prepared(
     queue: RenderQueue,
     cache: PipelineCache,
     shader: Handle<Shader>,
+    ui_shader: Handle<Shader>,
 ) {
     let (mut render, mut extract_schedule, entity) = extraction_fixture();
     render.insert_resource(device.clone());
@@ -703,6 +724,7 @@ fn assert_invalid_radial_is_not_prepared(
         previous = Some(render_entity);
     }
     assert_compositing_preparation(&mut render, &mut prepare_schedule, entity, camera, retained);
+    continuous_image::assert_original_preparation(&mut render, ui_shader);
 }
 
 #[test]
@@ -732,11 +754,11 @@ fn native_gradient_compositing_preparation() {
         .world_mut()
         .remove_resource::<PipelineCache>()
         .unwrap();
-    let (shaders, shader, _) = shader_assets();
+    let (shaders, shader, _, ui_shader) = shader_assets();
     for (id, shader) in shaders.iter() {
         cache.set_shader(id, shader.clone());
     }
-    assert_invalid_radial_is_not_prepared(device, queue, cache, shader);
+    assert_invalid_radial_is_not_prepared(device, queue, cache, shader, ui_shader);
 }
 
 fn assert_compositing_preparation(

@@ -572,6 +572,7 @@ fn update_uinode_geometry_recursive(
         if is_ghost_node {
             computed_node.set_if_neq(ComputedNode {
                 border_radius: computed_node.border_radius,
+                corner_shape: computed_node.corner_shape,
                 inverse_scale_factor: inverse_target_scale_factor,
                 em_size: *em_size,
                 rem_size,
@@ -798,9 +799,9 @@ pub fn update_border_radius(
     node_update_query
         .par_iter_mut()
         .for_each(|(mut node, style, target)| {
-            // We don't trigger change detection for changes to border radius
-            // unless the border radius actually changed
-            let new_border_radius = style.border_radius.resolve(
+            // Shape-only changes must invalidate extraction even when the radii are equal.
+            let new_border_radius = style.border_radius.resolve_for_shape(
+                style.corner_shape,
                 &ValContext::new(
                     node.inverse_scale_factor.recip(),
                     target.physical_size.as_vec2(),
@@ -811,6 +812,9 @@ pub fn update_border_radius(
             );
             if node.border_radius != new_border_radius {
                 node.border_radius = new_border_radius;
+            }
+            if node.corner_shape != style.corner_shape {
+                node.corner_shape = style.corner_shape;
             }
         });
 }

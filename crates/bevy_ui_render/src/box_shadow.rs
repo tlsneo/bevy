@@ -28,14 +28,17 @@ use bevy_render::{
 use bevy_render::{GpuResourceAppExt, RenderApp, RenderStartup};
 use bevy_shader::{Shader, ShaderDefVal};
 use bevy_ui::{
-    BoxShadow, CalculatedClip, ComputedNode, ComputedStackIndex, ComputedUiRenderTargetInfo,
-    ComputedUiTargetCamera, ResolvedBorderRadius, UiGlobalTransform, Val, ValContext,
+    canonical_continuous_reaches, continuous_box_has_interior, continuous_box_metrics,
+    continuous_root_reaches, inset_continuous_reaches, BoxShadow, CalculatedClip, ComputedNode,
+    ComputedStackIndex, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, CornerShape,
+    ResolvedBorderRadius, UiGlobalTransform, Val, ValContext,
 };
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
-    clipping::clip_polygon, BoxShadowSamples, RenderUiSystems, TransparentUi, UiCameraMap,
+    clipping::clip_polygon, extracted_node_corner, shader_flags, BoxShadowSamples, ExtractedCorner,
+    RenderUiSystems, TransparentUi, UiCameraMap,
 };
 
 use super::{stack_z_offsets, UiCameraView, QUAD_VERTEX_POSITIONS};
@@ -395,12 +398,42 @@ fn inset_aa_domain(
     Ok(())
 }
 
+fn inset_continuous_radii(
+    radii: [[f64; 2]; 4],
+    size: Vec2,
+    divisor: f64,
+) -> Result<ResolvedBorderRadius, InsetGeometryError> {
+    let mut result = [Vec2::ZERO; 4];
+    for (index, radius) in radii.into_iter().enumerate() {
+        if radius[0] <= 0.0 || radius[1] <= 0.0 {
+            continue;
+        }
+        result[index] = Vec2::new(
+            inset_finite(radius[0] / divisor)?,
+            inset_finite(radius[1] / divisor)?,
+        );
+        if result[index].cmple(Vec2::ZERO).any() {
+            return Err(InsetGeometryError::Unrepresentable);
+        }
+    }
+    Ok(canonical_continuous_reaches(
+        size,
+        ResolvedBorderRadius {
+            top_left: result[0],
+            top_right: result[1],
+            bottom_right: result[2],
+            bottom_left: result[3],
+        },
+    ))
+}
+
 fn resolve_inset_shadow(
     node: &ComputedNode,
     style: &bevy_ui::ShadowStyle,
     target: &ComputedUiRenderTargetInfo,
     transform: Affine2,
 ) -> Result<Option<InsetGeometry>, InsetGeometryError> {
+    let continuous = node.corner_shape() == CornerShape::Continuous;
     let padding = node.padding_box();
     let border = node.border();
     let radii = [
@@ -431,14 +464,24 @@ fn resolve_inset_shadow(
     if physical_size.into_iter().any(|axis| axis <= 0.0) {
         return Ok(None);
     }
-    let size = Vec2::new(
-        inset_finite(physical_size[0])?,
-        inset_finite(physical_size[1])?,
-    );
-    let center = Vec2::new(
-        inset_finite((f64::from(padding.min.x) + f64::from(padding.max.x)) * 0.5)?,
-        inset_finite((f64::from(padding.min.y) + f64::from(padding.max.y)) * 0.5)?,
-    );
+    let (center, size) = if continuous {
+        let (center, size) = continuous_box_metrics(padding);
+        if !center.is_finite() || !size.is_finite() {
+            return Err(InsetGeometryError::Unrepresentable);
+        }
+        (center, size)
+    } else {
+        (
+            Vec2::new(
+                inset_finite((f64::from(padding.min.x) + f64::from(padding.max.x)) * 0.5)?,
+                inset_finite((f64::from(padding.min.y) + f64::from(padding.max.y)) * 0.5)?,
+            ),
+            Vec2::new(
+                inset_finite(physical_size[0])?,
+                inset_finite(physical_size[1])?,
+            ),
+        )
+    };
     let transform = transform * Affine2::from_translation(center);
     if !transform.is_finite()
         || QUAD_VERTEX_POSITIONS
@@ -467,7 +510,16 @@ fn resolve_inset_shadow(
         return Ok(None);
     }
     let size = inset_size(physical_size)?;
-    let padding_radius = crate::shrink_border_radius(node.border_radius, border, size);
+    let padding_radius = if continuous {
+        inset_continuous_reaches(
+            node.size(),
+            continuous_root_reaches(node.size(), node.border_radius()),
+            center,
+            size,
+        )
+    } else {
+        crate::shrink_border_radius(node.border_radius, border, size)
+    };
     let corners = [
         padding_radius.top_left,
         padding_radius.top_right,
@@ -475,8 +527,13 @@ fn resolve_inset_shadow(
         padding_radius.bottom_left,
     ];
     let padding_radii = corners.map(|radius| [f64::from(radius.x), f64::from(radius.y)]);
-    let radius = inset_radii(padding_radii, physical_size, 1.0)?;
-    inset_aa_domain(size, Vec2::ZERO, size, radius)?;
+    let radius = if continuous {
+        padding_radius
+    } else {
+        let radius = inset_radii(padding_radii, physical_size, 1.0)?;
+        inset_aa_domain(size, Vec2::ZERO, size, radius)?;
+        radius
+    };
     let hole_size = [
         physical_size[0] - 2.0 * spread,
         physical_size[1] - 2.0 * spread,
@@ -508,15 +565,20 @@ fn resolve_inset_shadow(
                 [padding_radii[i][0] - spread, padding_radii[i][1] - spread]
             }
         });
+        let normalized_size = inset_size([hole_size[0] / sigma, hole_size[1] / sigma])?;
         let hole = InsetHole {
             center: Vec2::new(
                 inset_finite(offset[0] / sigma)?,
                 inset_finite(offset[1] / sigma)?,
             ),
-            size: inset_size([hole_size[0] / sigma, hole_size[1] / sigma])?,
-            radius: inset_radii(hole_radii, hole_size, sigma)?,
+            size: normalized_size,
+            radius: if continuous {
+                inset_continuous_radii(hole_radii, normalized_size, sigma)?
+            } else {
+                inset_radii(hole_radii, hole_size, sigma)?
+            },
         };
-        if blur == 0.0 {
+        if blur == 0.0 && !continuous {
             inset_aa_domain(size, hole.center, hole.size, hole.radius)?;
         }
         for axis in 0..2 {
@@ -549,6 +611,7 @@ fn resolve_inset_shadow(
 
 /// Description of a shadow to be sorted and queued for rendering
 pub struct ExtractedBoxShadow {
+    pub corner: ExtractedCorner,
     pub kind: BoxShadowKind,
     pub stack_index: u32,
     pub transform: Affine2,
@@ -676,6 +739,7 @@ pub fn extract_shadows(
         let ui_physical_viewport_size = target.physical_size().as_vec2();
         let scale_factor = target.scale_factor();
 
+        let (corner, root_radius) = extracted_node_corner(uinode);
         for drop_shadow in box_shadow.iter() {
             if drop_shadow.color.is_fully_transparent() {
                 continue;
@@ -687,6 +751,7 @@ pub fn extract_shadows(
                 let inset = match resolved {
                     Ok(None) => continue,
                     Ok(Some(geometry)) => ExtractedBoxShadow {
+                        corner,
                         kind: BoxShadowKind::Inset {
                             hole: geometry.hole,
                         },
@@ -706,6 +771,7 @@ pub fn extract_shadows(
                             "inset shadow geometry is not representable"
                         );
                         ExtractedBoxShadow {
+                            corner,
                             kind: BoxShadowKind::InvalidInset,
                             stack_index,
                             transform,
@@ -760,10 +826,15 @@ pub fn extract_shadows(
             nodes_processed_this_frame.insert(main_entity);
 
             let radius = ResolvedBorderRadius {
-                top_left: uinode.border_radius.top_left * spread_ratio,
-                top_right: uinode.border_radius.top_right * spread_ratio,
-                bottom_left: uinode.border_radius.bottom_left * spread_ratio,
-                bottom_right: uinode.border_radius.bottom_right * spread_ratio,
+                top_left: root_radius.top_left * spread_ratio,
+                top_right: root_radius.top_right * spread_ratio,
+                bottom_left: root_radius.bottom_left * spread_ratio,
+                bottom_right: root_radius.bottom_right * spread_ratio,
+            };
+            let radius = if corner == ExtractedCorner::Continuous {
+                canonical_continuous_reaches(shadow_size, radius)
+            } else {
+                radius
             };
 
             extracted_box_shadows
@@ -774,6 +845,7 @@ pub fn extract_shadows(
                 .insert(
                     commands.spawn_empty().id(),
                     ExtractedBoxShadow {
+                        corner,
                         kind: BoxShadowKind::Outer,
                         stack_index,
                         transform: Affine2::from(transform) * Affine2::from_translation(offset),
@@ -995,7 +1067,7 @@ pub fn prepare_shadows(
                 if index_count == 0 {
                     continue;
                 }
-                let (flags, hole_center_size, hole_radius) = match box_shadow.kind {
+                let (mut flags, hole_center_size, hole_radius) = match box_shadow.kind {
                     BoxShadowKind::Outer => (0, [0.0; 4], [[0.0; 4]; 2]),
                     BoxShadowKind::Inset { hole: None } => (3, [0.0; 4], [[0.0; 4]; 2]),
                     BoxShadowKind::Inset { hole: Some(hole) } => (
@@ -1005,6 +1077,18 @@ pub fn prepare_shadows(
                     ),
                     BoxShadowKind::InvalidInset => unreachable!(),
                 };
+
+                if box_shadow.corner == ExtractedCorner::Continuous {
+                    flags |= shader_flags::CONTINUOUS;
+                    if !continuous_box_has_interior(box_shadow.size, box_shadow.radius) {
+                        flags |= shader_flags::EMPTY_OUTER;
+                    }
+                    if let BoxShadowKind::Inset { hole: Some(hole) } = box_shadow.kind
+                        && !continuous_box_has_interior(hole.size, hole.radius)
+                    {
+                        flags |= 2;
+                    }
+                }
 
                 for vertex in &vertices {
                     ui_meta.vertices.push(BoxShadowVertex {

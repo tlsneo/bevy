@@ -1,4 +1,6 @@
 use super::*;
+#[path = "continuous.rs"]
+mod continuous;
 use bevy_app::TaskPoolPlugin;
 use bevy_asset::AssetPlugin;
 use bevy_image::ImagePlugin;
@@ -32,6 +34,10 @@ fn shader_assets() -> (Assets<Shader>, Handle<Shader>) {
         (
             "embedded://bevy_render/globals.wesl",
             include_str!("../../../../bevy_render/src/globals.wesl"),
+        ),
+        (
+            "embedded://bevy_ui_render/corner_shape.wesl",
+            include_str!("../../corner_shape.wesl"),
         ),
         (
             "embedded://bevy_ui_render/ui.wesl",
@@ -700,4 +706,5 @@ fn native_ordinary_inset_pixels_and_failure_semantics() {
             .all(|item| item.batch_range.is_empty())
     );
     assert!(bytes.iter().all(|value| *value == 0));
+    continuous::assert_continuous_pixels(&mut f);
 }

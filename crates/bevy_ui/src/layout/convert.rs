@@ -825,6 +825,7 @@ mod tests {
                 bottom: Val::Percent(31.),
             },
             border_radius: BorderRadius::DEFAULT,
+            corner_shape: crate::CornerShape::Round,
             flex_grow: 1.,
             flex_shrink: 0.,
             flex_basis: Val::ZERO,

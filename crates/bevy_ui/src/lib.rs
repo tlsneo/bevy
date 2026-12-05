@@ -29,6 +29,7 @@ use bevy_picking::PickingSystems;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 mod accessibility;
 pub use accessibility::AccessibilityUiSystems;
+mod corner_shape;
 mod geometry;
 mod layout;
 mod scroll_into_view;
@@ -37,6 +38,10 @@ mod ui_node;
 mod val;
 
 use bevy_text::{detect_text_needs_rerender, EditableTextSystems};
+pub use corner_shape::{
+    canonical_continuous_reaches, continuous_box_has_interior, continuous_box_metrics,
+    continuous_root_reaches, inset_continuous_reaches, CornerShape,
+};
 pub use geometry::*;
 pub use gradients::*;
 pub use interaction_states::{
@@ -63,6 +68,7 @@ pub mod prelude {
     #[doc(hidden)]
     pub use {
         crate::{
+            corner_shape::CornerShape,
             geometry::*,
             gradients::*,
             ui_node::*,

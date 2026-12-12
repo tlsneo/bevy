@@ -64,17 +64,17 @@ fn add_mesh(
     mut quad: Local<Option<Handle<Mesh>>>,
     mut commands: Commands,
 ) {
-    let quad = quad.get_or_insert_with(|| {
-        meshes.add({
-            let mesh = Rectangle::from_size(vec2(1.0, 1.0))
-                .mesh()
-                .build()
-                .with_removed_attribute(Mesh::ATTRIBUTE_NORMAL);
-            mesh.compressed_mesh(&MeshCompressionArgs::regular())
-                .unwrap()
-        })
-    });
     for entity in sprites {
+        let quad = quad.get_or_insert_with(|| {
+            meshes.add({
+                let mesh = Rectangle::from_size(vec2(1.0, 1.0))
+                    .mesh()
+                    .build()
+                    .with_removed_attribute(Mesh::ATTRIBUTE_NORMAL);
+                mesh.compressed_mesh(&MeshCompressionArgs::regular())
+                    .unwrap()
+            })
+        });
         commands.entity(entity).insert(Mesh2d(quad.clone()));
     }
 }
